@@ -1,8 +1,8 @@
 from datetime import date
 
 
-def format_vnd(amount: int) -> str:
-    """Format an integer amount with the dashboard's Vietnamese currency style."""
+def format_vnd(amount: int | float) -> str:
+    """Format an amount with the existing whole-VND display style."""
     return f"{amount:,.0f} đ".replace(",", ".")
 
 

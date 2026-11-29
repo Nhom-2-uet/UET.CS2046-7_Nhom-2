@@ -17,7 +17,11 @@ from frontend.components.design_system import (
     apply_design_system,
     render_brand,
 )
-from frontend.user_state import get_display_name, get_user_id, set_user
+from frontend.components.notification_center import (
+    render_account_menu,
+    render_notification_center,
+)
+from frontend.user_state import get_user_id, set_user
 from views.account import render_account
 from views.dashboard import render_dashboard
 from views.transactions import render_transactions
@@ -43,10 +47,9 @@ st.set_page_config(
 )
 apply_design_system()
 
-st.title("AI Expense Assistant")
-st.caption("Trợ lý quản lý chi tiêu thông minh dành cho sinh viên")
-
 if get_user_id() is None:
+    st.title("AI Expense Assistant")
+    st.caption("Trợ lý quản lý chi tiêu thông minh dành cho sinh viên")
     st.subheader("Đăng nhập để sử dụng ứng dụng")
     login_tab, register_tab = st.tabs(["Đăng nhập", "Tạo tài khoản"])
 
@@ -88,12 +91,11 @@ if get_user_id() is None:
     st.info("Nếu bạn chưa có tài khoản, hãy tạo một tài khoản mới để sử dụng ứng dụng.")
     st.stop()
 
+# Per-rerun page data may be published here for the notification component to reuse.
+st.session_state.pop("_notification_run_sources", None)
+
 with st.sidebar:
     render_brand()
-    st.caption(f"Đang đăng nhập: {get_display_name() or 'Người dùng'}")
-    if st.button("Đăng xuất", use_container_width=True):
-        _logout_current_user()
-    st.markdown("---")
     st.caption("ĐIỀU HƯỚNG")
     selected_page = st.radio(
         "Điều hướng",
@@ -101,6 +103,15 @@ with st.sidebar:
         index=0,
         key="app_page",
     )
+    st.markdown("---")
+    render_account_menu(_logout_current_user)
+
+topbar_title, topbar_notifications = st.columns([6, 1], vertical_alignment="center")
+with topbar_title:
+    st.title("AI Expense Assistant")
+    st.caption("Trợ lý quản lý chi tiêu thông minh dành cho sinh viên")
+with topbar_notifications:
+    notification_slot = st.empty()
 
 if selected_page == "AI Chat":
     render_ai_assistant()
@@ -114,3 +125,6 @@ elif selected_page == "Saving Goals":
     render_saving_goals()
 else:
     render_account(_logout_current_user)
+
+with notification_slot.container():
+    render_notification_center()

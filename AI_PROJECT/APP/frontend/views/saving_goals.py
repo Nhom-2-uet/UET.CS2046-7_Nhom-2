@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from frontend.api_client import request
+from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -230,15 +231,34 @@ def _render_goal_management(goals: list[Any]) -> None:
 
 def render_saving_goals() -> None:
     st.markdown(_SAVING_GOALS_STYLES, unsafe_allow_html=True)
+    selected_month = st.session_state.get("budget_month", date.today().replace(day=1))
+    selected_month = (
+        selected_month.replace(day=1)
+        if isinstance(selected_month, date)
+        else date.fromisoformat(str(selected_month)[:10]).replace(day=1)
+        if selected_month
+        else date.today().replace(day=1)
+    )
     try:
         with st.spinner("Đang tải mục tiêu..."):
             response = request("goal.list")
     except Exception as error:
+        st.session_state["_notification_run_sources"] = {
+            "user_id": get_user_id(),
+            "month": selected_month,
+            "errors": {"goals": str(error)},
+        }
         render_page_header("Mục tiêu tiết kiệm", "Theo dõi kế hoạch và tiến độ tích lũy của bạn.")
         render_error_state(f"Không tải được mục tiêu: {error}")
         return
 
     goals = response if isinstance(response, (list, tuple)) else []
+    st.session_state["_notification_run_sources"] = {
+        "user_id": get_user_id(),
+        "month": selected_month,
+        "goals": list(goals),
+        "errors": {},
+    }
     valid_goals = [goal for goal in goals if _field(goal, "goal_id") is not None]
     active_goals = [goal for goal in valid_goals if _field(goal, "status") == "active"]
     finished_goals = [goal for goal in valid_goals if _field(goal, "status") == "finished"]

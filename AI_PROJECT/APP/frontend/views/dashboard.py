@@ -1,7 +1,7 @@
 """Personal finance overview rendered from the existing finance summary API."""
 
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 import pandas as pd
 import plotly.express as px
@@ -36,6 +36,13 @@ _DASHBOARD_STYLES = """
 """
 
 
+class _TransactionFrameRow(TypedDict):
+    date: pd.Timestamp
+    type: str
+    amount: float
+    category: object
+
+
 def _field(item: Any, name: str, default: Any = None) -> Any:
     """Read a response field from either a dict or the backend dataclass."""
     if isinstance(item, dict):
@@ -50,7 +57,7 @@ def _as_records(value: Any) -> list[Any]:
 
 def _transaction_frame(records: list[Any]) -> pd.DataFrame:
     """Build a chart-ready frame, dropping rows missing required chart fields."""
-    rows = []
+    rows: list[_TransactionFrameRow] = []
     for item in records:
         raw_date = _field(item, "transaction_date")
         raw_amount = _field(item, "amount_vnd")
@@ -63,13 +70,13 @@ def _transaction_frame(records: list[Any]) -> pd.DataFrame:
             continue
         rows.append(
             {
-                "date": parsed_date,
+                "date": pd.Timestamp(parsed_date),
                 "type": transaction_type,
                 "amount": float(amount),
                 "category": _field(item, "category_name") or "Khác",
             }
         )
-    return pd.DataFrame(rows, columns=["date", "type", "amount", "category"])
+    return pd.DataFrame.from_records(rows, columns=["date", "type", "amount", "category"])
 
 
 def _transaction_date_key(item: Any) -> date:
@@ -167,9 +174,9 @@ def render_dashboard() -> None:
                 render_empty_state("Chưa có dữ liệu giao dịch hợp lệ để vẽ biểu đồ trong kỳ này.")
             else:
                 daily = (
-                    frame.groupby(["date", "type"], as_index=False)["amount"]
-                    .sum()
-                    .sort_values("date")
+                    frame.groupby(["date", "type"], as_index=False)
+                    .agg(amount=("amount", "sum"))
+                    .sort_values(by="date")
                 )
                 daily["Loại"] = daily["type"].map(
                     {"income": "Thu nhập", "expense": "Chi tiêu"}

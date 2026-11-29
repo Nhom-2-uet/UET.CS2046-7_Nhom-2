@@ -3,6 +3,7 @@
 from datetime import date, timedelta
 from html import escape
 from typing import Any
+import unicodedata
 
 import pandas as pd
 import plotly.express as px
@@ -36,6 +37,11 @@ _BUDGET_STYLES = """
 .budget-status-danger { background: #fff0ef; color: #cf3e37; }
 .budget-status-neutral { background: #eef2f7; color: #64748b; }
 .budget-expense-total { color: #d96516; background: #fff3e6; border-radius: 999px; padding: .3rem .7rem; font-size: .8rem; font-weight: 700; text-align: center; }
+.budget-fixed-caption { max-width: 58rem; margin: -.25rem 0 1rem; color: #64748b; font-size: .86rem; line-height: 1.55; }
+[class*="st-key-budget-fixed-expense-"] { min-height: 4.8rem; }
+.budget-category-heading { display: flex; align-items: center; gap: .55rem; min-height: 2rem; margin-bottom: .35rem; color: #202938; font-size: 1rem; font-weight: 720; overflow-wrap: anywhere; }
+.budget-category-icon { display: grid; flex: 0 0 2rem; width: 2rem; height: 2rem; place-items: center; border-radius: .65rem; background: #eef5ff; color: #3984e8; }
+[class*="st-key-budget-category-card-"] { min-height: 15rem; }
 [data-testid="stMetricLabel"] p { color: #8491a3; font-size: .82rem; font-weight: 600; }
 [data-testid="stMetricValue"] { color: #202938; font-size: clamp(1.2rem, 2vw, 1.65rem); }
 @media (max-width: 700px) {
@@ -181,6 +187,43 @@ def _category_budget_state_key(user_id: int | None, selected_month: date) -> str
     return f"category_budget_drafts:{user_id or 'anonymous'}:{selected_month:%Y-%m}"
 
 
+def _required_expense_sort_key(item: Any) -> tuple[int, str, int]:
+    """Keep the two requested expense types in the first row and 'other' last."""
+    name = str(getattr(item, "name", "")).casefold()
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFKD", name)
+        if not unicodedata.combining(char)
+    )
+    if "tien tro" in normalized or "tien nha" in normalized or "phong tro" in normalized or "nha tro" in normalized:
+        priority = 0
+    elif "di lai" in normalized or "di chuyen" in normalized or "xe om" in normalized:
+        priority = 1
+    elif normalized.strip() in {"khac", "other"}:
+        priority = 3
+    else:
+        priority = 2
+    return priority, name, int(getattr(item, "expense_id", 0) or 0)
+
+
+def _category_icon(name: str) -> str:
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFKD", name.casefold())
+        if not unicodedata.combining(char)
+    )
+    for keywords, icon in (
+        (("an uong", "thuc an", "food"), "🍜"),
+        (("mua sam", "shopping", "quan ao"), "🛍️"),
+        (("giai tri", "entertainment"), "🎬"),
+        (("di lai", "di chuyen", "transport", "travel"), "🚌"),
+        (("nha o", "rent", "tien tro"), "🏠"),
+        (("hoc", "education", "sach"), "📚"),
+        (("suc khoe", "health", "y te"), "💊"),
+    ):
+        if any(keyword in normalized for keyword in keywords):
+            return icon
+    return "◉"
+
+
 def _render_category_budget_editor(
     name: str,
     current_limit: int | None,
@@ -254,11 +297,11 @@ def _render_category_budget_confirmation(
 
 def _render_required_expenses(all_expenses: list[Any]) -> None:
     st.markdown(
-        '<div class="budget-section-title">Khoản chi bắt buộc</div>',
+        '<div class="budget-section-title">Khoản chi cố định</div>',
         unsafe_allow_html=True,
     )
     st.markdown(
-        '<div class="budget-section-caption">Các khoản cần thanh toán và ngày đến hạn.</div>',
+        '<div class="budget-fixed-caption">Các khoản cần thanh toán hoặc nghĩa vụ tài chính đã lên kế hoạch, ví dụ tiền trọ, học phí và khoản định kỳ.</div>',
         unsafe_allow_html=True,
     )
 
@@ -276,7 +319,7 @@ def _render_required_expenses(all_expenses: list[Any]) -> None:
     )
     header, total_col, expand_col = st.columns([4, 1.5, 1])
     with header:
-        st.markdown("**🗓️  Khoản chi bắt buộc**")
+        st.markdown("**🗓️  Khoản chi cố định**")
     with total_col:
         st.markdown(
             f'<div class="budget-expense-total">Chưa thanh toán: {format_vnd(unpaid_total)}</div>',
@@ -333,14 +376,34 @@ def _render_required_expenses(all_expenses: list[Any]) -> None:
         render_empty_state("Không có khoản chi phù hợp với trạng thái đã chọn.")
         return
 
-    for item in visible_expenses:
+    ranked_expenses = sorted(visible_expenses, key=_required_expense_sort_key)
+    rent_expenses = [item for item in ranked_expenses if _required_expense_sort_key(item)[0] == 0]
+    travel_expenses = [item for item in ranked_expenses if _required_expense_sort_key(item)[0] == 1]
+    other_expenses = [
+        item for item in ranked_expenses
+        if _required_expense_sort_key(item)[0] not in {0, 1}
+    ]
+    if rent_expenses and travel_expenses:
+        ordered_expenses = [
+            rent_expenses[0], travel_expenses[0],
+            *rent_expenses[1:], *travel_expenses[1:], *other_expenses,
+        ]
+    else:
+        ordered_expenses = ranked_expenses
+    expense_columns = st.columns(2, gap="medium")
+    for index, item in enumerate(ordered_expenses):
         due_date = getattr(item, "due_date", None)
         due_label = format_date(due_date) if isinstance(due_date, date) else "Chưa có ngày"
         amount = _amount(getattr(item, "amount_vnd", None))
         amount_label = format_vnd(amount) if amount is not None else "Số tiền chưa rõ"
         name = escape(str(getattr(item, "name", "Khoản chi")))
         status = item.status
-        with st.expander(f"📅  {name}  ·  {amount_label}  ·  {EXPENSE_STATUS_LABELS[status]}"):
+        expense_id = getattr(item, "expense_id", index)
+        with expense_columns[index % 2], st.container(
+            key=f"budget-fixed-expense-{expense_id}"
+        ), st.expander(
+            f"📅  {name}  ·  {amount_label}  ·  {EXPENSE_STATUS_LABELS[status]}"
+        ):
             detail_cols = st.columns([1, 1, 1.5])
             detail_cols[0].caption("Ngày đến hạn")
             detail_cols[0].write(due_label)
@@ -487,6 +550,21 @@ def render_budget() -> None:
         except Exception as error:
             errors["categories"] = error
 
+    notification_sources: dict[str, Any] = {
+        "user_id": get_user_id(),
+        "month": selected_month,
+        "errors": {
+            source: error
+            for source, error in errors.items()
+            if source in {"transactions", "settings"}
+        },
+    }
+    if "transactions" not in errors:
+        notification_sources["transactions"] = transactions
+    if "settings" not in errors:
+        notification_sources["settings"] = settings
+    st.session_state["_notification_run_sources"] = notification_sources
+
     if "settings" in errors:
         render_error_state(f"Không tải được thiết lập ngân sách: {errors['settings']}")
     if "transactions" in errors:
@@ -623,7 +701,7 @@ def render_budget() -> None:
         _render_required_expenses(all_expenses)
     else:
         st.markdown(
-            '<div class="budget-section-title">Khoản chi bắt buộc</div>',
+            '<div class="budget-section-title">Khoản chi cố định</div>',
             unsafe_allow_html=True,
         )
 
@@ -632,7 +710,7 @@ def render_budget() -> None:
         unsafe_allow_html=True,
     )
     st.markdown(
-        '<div class="budget-section-caption">Hạn mức danh mục bên dưới là bản nháp tạm thời trong phiên này; backend hiện chưa có API lưu chúng.</div>',
+        '<div class="budget-section-caption">Hạn mức chi tiêu theo danh mục là số tiền tối đa bạn dự định chi cho từng nhóm, như ăn uống, mua sắm hoặc giải trí. Hạn mức này chỉ lưu tạm trong phiên, chưa được lưu vào hệ thống.</div>',
         unsafe_allow_html=True,
     )
     category_totals: dict[str, int] = {}
@@ -680,8 +758,11 @@ def render_budget() -> None:
             category_editor_key = f"{editor_key}:{index}"
             category_delete_key = f"{delete_key}:{index}"
             with category_columns[index % 2]:
-                with section_container():
-                    st.markdown(f"**◉  {escape(name)}**")
+                with st.container(border=True, key=f"budget-category-card-{index}"):
+                    st.markdown(
+                        f'<div class="budget-category-heading"><span class="budget-category-icon">{_category_icon(name)}</span><span>{escape(name)}</span></div>',
+                        unsafe_allow_html=True,
+                    )
                     if limit is None:
                         st.metric("Đã chi", format_vnd(spent))
                         st.caption("Chưa thiết lập hạn mức")
@@ -690,11 +771,16 @@ def render_budget() -> None:
                         amount_col, limit_col = st.columns(2)
                         amount_col.metric("Đã chi", format_vnd(spent))
                         limit_col.metric("Hạn mức nháp", format_vnd(limit))
-                        st.caption(f"Còn lại: {format_vnd(remaining)}")
+                        if remaining is not None and remaining < 0:
+                            st.caption(f"Vượt hạn mức: {format_vnd(abs(remaining))}")
+                        else:
+                            st.caption(f"Còn lại: {format_vnd(remaining or 0)}")
                         if usage is not None and usage >= 1:
                             st.error(f"Đã vượt hạn mức {usage:.0%}.")
-                        elif usage is not None and usage >= 0.8:
-                            st.warning(f"Sắp chạm hạn mức · đã dùng {usage:.0%}.")
+                        elif usage is not None and usage >= 0.9:
+                            st.warning(f"Sắp vượt hạn mức · đã dùng {usage:.0%}.")
+                        elif usage is not None and usage >= 0.7:
+                            st.warning(f"Đang tiến gần hạn mức · đã dùng {usage:.0%}.")
                         else:
                             st.caption(f"Đã sử dụng {usage:.0%} hạn mức.")
                         st.progress(progress, text=f"{usage:.0%} đã sử dụng")
