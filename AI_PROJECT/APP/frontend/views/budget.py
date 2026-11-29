@@ -9,6 +9,7 @@ import plotly.express as px
 import streamlit as st
 
 from frontend.api_client import request
+from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -174,6 +175,81 @@ def _render_settings(settings: Any) -> None:
                     st.rerun()
                 except Exception as error:
                     render_error_state(f"Không thể lưu ngân sách: {error}")
+
+
+def _category_budget_state_key(user_id: int | None, selected_month: date) -> str:
+    return f"category_budget_drafts:{user_id or 'anonymous'}:{selected_month:%Y-%m}"
+
+
+def _render_category_budget_editor(
+    name: str,
+    current_limit: int | None,
+    editor_key: str,
+    delete_key: str,
+    draft_limits: dict[str, int],
+) -> None:
+    """Edit a session-only category limit; no backend command exists yet."""
+    with section_container():
+        st.markdown(f"**Thiết lập hạn mức · {escape(name)}**")
+        if current_limit is not None:
+            st.caption(f"Hạn mức nháp hiện tại: {format_vnd(current_limit)}")
+        with st.form(f"category_budget_form_{editor_key}"):
+            limit = st.number_input(
+                "Hạn mức chi tiêu (VND)",
+                min_value=1,
+                step=100_000,
+                value=max(1, current_limit or 1),
+                key=f"category_budget_input_{editor_key}",
+            )
+            save = st.form_submit_button("Lưu nháp", type="primary")
+        cancel_col, delete_col = st.columns(2)
+        with cancel_col:
+            cancel = st.button("Hủy", key=f"category_budget_cancel_{editor_key}")
+        with delete_col:
+            delete = st.button(
+                "Xóa hạn mức" if current_limit is not None else "Bỏ hạn mức",
+                key=f"category_budget_delete_{editor_key}",
+                disabled=current_limit is None,
+            )
+        if save:
+            if limit <= 0:
+                st.error("Hạn mức phải lớn hơn 0 VND.")
+            else:
+                draft_limits[name] = int(limit)
+                st.session_state[editor_key] = None
+                st.success("Đã lưu hạn mức nháp trong phiên hiện tại; chưa lưu lên backend.")
+                st.rerun()
+        if cancel:
+            st.session_state[editor_key] = None
+            st.rerun()
+        if delete:
+            st.session_state[delete_key] = name
+            st.rerun()
+
+
+def _render_category_budget_confirmation(
+    name: str,
+    editor_key: str,
+    delete_key: str,
+    draft_limits: dict[str, int],
+) -> None:
+    st.warning(f"Xóa hạn mức nháp của danh mục **{name}** khỏi phiên hiện tại?")
+    confirm_col, cancel_col = st.columns(2)
+    with confirm_col:
+        confirmed = st.button(
+            "Xác nhận xóa", type="primary", key=f"{delete_key}_confirm"
+        )
+    with cancel_col:
+        cancelled = st.button("Hủy", key=f"{delete_key}_cancel")
+    if confirmed:
+        draft_limits.pop(name, None)
+        st.session_state[delete_key] = None
+        st.session_state[editor_key] = None
+        st.success("Đã xóa hạn mức nháp trong phiên hiện tại.")
+        st.rerun()
+    if cancelled:
+        st.session_state[delete_key] = None
+        st.rerun()
 
 
 def _render_required_expenses(all_expenses: list[Any]) -> None:
@@ -556,7 +632,7 @@ def render_budget() -> None:
         unsafe_allow_html=True,
     )
     st.markdown(
-        '<div class="budget-section-caption">Số liệu chi tiêu thật trong tháng; backend hiện chưa lưu hạn mức riêng cho từng danh mục.</div>',
+        '<div class="budget-section-caption">Hạn mức danh mục bên dưới là bản nháp tạm thời trong phiên này; backend hiện chưa có API lưu chúng.</div>',
         unsafe_allow_html=True,
     )
     category_totals: dict[str, int] = {}
@@ -572,6 +648,12 @@ def render_budget() -> None:
         if isinstance(item, dict) and isinstance(item.get("name"), str)
     }
     names = sorted(known_names | set(category_totals))
+    state_key = _category_budget_state_key(get_user_id(), selected_month)
+    draft_limits = st.session_state.setdefault(state_key, {})
+    editor_key = f"{state_key}:editor"
+    delete_key = f"{state_key}:delete"
+    st.session_state.setdefault(editor_key, None)
+    st.session_state.setdefault(delete_key, None)
     total_spending = sum(category_totals.values())
     unassigned_spending = sum(
         row["amount"]
@@ -591,14 +673,45 @@ def render_budget() -> None:
         for index, name in enumerate(names):
             spent = category_totals.get(name, 0)
             share = spent / total_spending if total_spending else 0
+            limit = draft_limits.get(name)
+            usage = spent / limit if limit else None
+            remaining = limit - spent if limit is not None else None
+            progress = min(max(usage or 0, 0), 1)
+            category_editor_key = f"{editor_key}:{index}"
+            category_delete_key = f"{delete_key}:{index}"
             with category_columns[index % 2]:
                 with section_container():
                     st.markdown(f"**◉  {escape(name)}**")
-                    amount_col, share_col = st.columns([2, 1])
-                    amount_col.write(format_vnd(spent))
-                    share_col.caption(f"{share * 100:.0f}% chi tiêu")
-                    st.caption("Hạn mức riêng: chưa được backend hỗ trợ.")
-                    st.progress(share, text="Tỷ trọng chi tiêu trong tháng")
+                    if limit is None:
+                        st.metric("Đã chi", format_vnd(spent))
+                        st.caption("Chưa thiết lập hạn mức")
+                        st.progress(0.0, text="Chưa có hạn mức để tính tiến độ")
+                    else:
+                        amount_col, limit_col = st.columns(2)
+                        amount_col.metric("Đã chi", format_vnd(spent))
+                        limit_col.metric("Hạn mức nháp", format_vnd(limit))
+                        st.caption(f"Còn lại: {format_vnd(remaining)}")
+                        if usage is not None and usage >= 1:
+                            st.error(f"Đã vượt hạn mức {usage:.0%}.")
+                        elif usage is not None and usage >= 0.8:
+                            st.warning(f"Sắp chạm hạn mức · đã dùng {usage:.0%}.")
+                        else:
+                            st.caption(f"Đã sử dụng {usage:.0%} hạn mức.")
+                        st.progress(progress, text=f"{usage:.0%} đã sử dụng")
+                    st.caption(f"Tỷ trọng trong chi tiêu tháng: {share:.0%}")
+                    action_label = "Chỉnh sửa hạn mức" if limit is not None else "Thiết lập hạn mức"
+                    if st.button(action_label, key=f"{category_editor_key}:open"):
+                        st.session_state[editor_key] = name
+                        st.session_state[delete_key] = None
+                        st.rerun()
+                    if st.session_state.get(editor_key) == name:
+                        _render_category_budget_editor(
+                            name, limit, category_editor_key, category_delete_key, draft_limits
+                        )
+                    if st.session_state.get(category_delete_key) == name:
+                        _render_category_budget_confirmation(
+                            name, editor_key, category_delete_key, draft_limits
+                        )
                     if spent == 0:
                         st.caption("Chưa phát sinh chi tiêu trong kỳ.")
 

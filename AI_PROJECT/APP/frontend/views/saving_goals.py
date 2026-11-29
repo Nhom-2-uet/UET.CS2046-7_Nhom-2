@@ -42,6 +42,7 @@ _SAVING_GOALS_STYLES = """
 .goal-amount-caption { color:#8491a3; font-size:.78rem; }
 .goal-card-meta { display:flex; justify-content:space-between; gap:.5rem; margin-top:.45rem; color:#64748b; font-size:.78rem; }
 .goal-card-remaining { margin-top:.25rem; color:#64748b; font-size:.78rem; }
+.goal-completion-note { margin-top:.45rem; color:#64748b; font-size:.78rem; }
 .goal-section-title { margin:1.35rem 0 .2rem; color:#202938; font-size:1.1rem; font-weight:730; }
 .goal-section-caption { margin:0 0 .7rem; color:#8491a3; font-size:.82rem; }
 .goal-empty { padding:.45rem .2rem; text-align:center; }
@@ -121,6 +122,26 @@ def _render_goal_card(goal: Any) -> None:
             f'<strong>{escape(format_vnd(remaining))}</strong></div>',
             unsafe_allow_html=True,
         )
+        if status == "finished":
+            st.caption("Ngày hoàn thành chưa được API Saving Goals cung cấp.")
+        elif status == "active":
+            eligible = progress >= target and target > 0
+            st.button(
+                "Đánh dấu hoàn thành",
+                key=f"goal_complete_unavailable_{_field(goal, 'goal_id')}",
+                disabled=True,
+                help="Backend hiện chưa có API hoàn thành mục tiêu; trạng thái không được thay đổi.",
+                use_container_width=True,
+            )
+            note = (
+                "Đã tích lũy đủ, nhưng backend chưa hỗ trợ lưu trạng thái hoàn thành."
+                if eligible
+                else "Chỉ đủ điều kiện khi tiến độ thực tế đạt mục tiêu; backend hiện chưa có API hoàn thành."
+            )
+            st.markdown(
+                f'<div class="goal-completion-note">{escape(note)}</div>',
+                unsafe_allow_html=True,
+            )
 
 
 def _render_create_form(active_goals: list[Any]) -> None:
