@@ -3,7 +3,7 @@ from datetime import date
 
 from dotenv import load_dotenv
 from pathlib import Path
-from openai import OpenAI, api_key
+from openai import OpenAI
 
 from APP.configuration import get_setting
 from APP.schemas.transaction_schema import TransactionList

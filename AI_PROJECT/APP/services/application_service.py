@@ -76,7 +76,7 @@ def _parse_amount_from_question(question: str) -> int | None:
 
 
 def _build_finance_answer(question: str, user_id: int) -> dict[str, Any]:
-    """Compute trusted personal finance context, then ask Gemini to advise."""
+    """Compute trusted personal finance context, then ask AIS to advise."""
     today = date.today()
     if today.month == 1:
         previous_year, previous_month = today.year - 1, 12
