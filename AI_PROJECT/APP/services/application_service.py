@@ -11,7 +11,7 @@ from services.logic.analytics.finance_service import FinanceService
 from services.ai_service import (
     answer_finance_question,
     explain_finance_result,
-    extract_with_gemini,
+    extract_with_openai,
 )
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.repositories import budget_repository as budgets
@@ -76,7 +76,7 @@ def _parse_amount_from_question(question: str) -> int | None:
 
 
 def _build_finance_answer(question: str, user_id: int) -> dict[str, Any]:
-    """Compute trusted personal finance context, then ask Gemini to advise."""
+    """Compute trusted personal finance context, then ask AIS to advise."""
     today = date.today()
     if today.month == 1:
         previous_year, previous_month = today.year - 1, 12
@@ -250,7 +250,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             data["username"], data["password"], data["display_name"]
         )
     if command == "ai.extract":
-        return extract_with_gemini(data["text"])
+        return extract_with_openai(data["text"])
     if command == "ai.explain":
         return explain_finance_result(data["result"])
 

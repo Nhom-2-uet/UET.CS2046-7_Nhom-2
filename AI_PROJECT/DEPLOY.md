@@ -21,7 +21,7 @@ dependencies ở thư mục gốc repository; dự án đã có `requirements.tx
 ## Khai báo Secrets trong Streamlit Community Cloud
 
 Trong phần Advanced settings → Secrets, khai báo theo TOML, thay các giá trị mẫu
-bằng thông tin database và Gemini của bạn:
+bằng thông tin database và OpenAI API của bạn:
 
 ```toml
 DB_HOST = "your-tidb-host"
@@ -30,8 +30,8 @@ DB_NAME = "chi_tieu_sinh_vien"
 DB_USER = "your_tidb_user"
 DB_PASSWORD = "your_tidb_password"
 DB_SSL_CA = "/etc/ssl/certs/ca-certificates.crt"
-GEMINI_API_KEY = "your_gemini_api_key"
-GEMINI_MODEL = "your_gemini_model"
+OPENAI_API_KEY = "your_openai_api_key"
+OPENAI_MODEL = "your_openai_model"
 ```
 
 Không commit file secrets hoặc `.env` lên GitHub. Sau khi deploy, mở đường dẫn

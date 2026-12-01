@@ -52,7 +52,7 @@ if not exist "%ENV_FILE%" (
     if exist "%ENV_TEMPLATE%" (
         copy /Y "%ENV_TEMPLATE%" "%ENV_FILE%" >nul
         echo [2/4] Da tao AI_PROJECT\.env tu file mau.
-        echo Hay mo file AI_PROJECT\.env va dien thong tin MySQL, Gemini truoc khi chay.
+        echo Hay mo file AI_PROJECT\.env va dien thong tin MySQL, OpenAI API truoc khi chay.
         echo MySQL phai dang chay va DB_HOST phai tro den may chu ma ban truy cap duoc.
         pause
         exit /b 1
