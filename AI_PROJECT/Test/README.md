@@ -18,11 +18,11 @@ Từ thư mục gốc repo, chạy:
 python .\AI_PROJECT\Test\test_ai.py
 ```
 
-Lệnh này kiểm tra số lượng, phân bố nhóm, tính duy nhất của mã ca và cấu trúc dữ liệu. Nó không gọi Gemini.
+Lệnh này kiểm tra số lượng, phân bố nhóm, tính duy nhất của mã ca và cấu trúc dữ liệu. Nó không gọi API AI.
 
-## Chạy benchmark Gemini trực tiếp
+## Chạy benchmark OpenAI trực tiếp
 
-Trước tiên cấu hình `GEMINI_API_KEY` và `GEMINI_MODEL` trong `AI_PROJECT/.env`. Nên chạy thử một số lượng nhỏ trước:
+Trước tiên cấu hình `OPENAI_API_KEY` và `OPENAI_MODEL` trong `AI_PROJECT/.env`. Nên chạy thử một số lượng nhỏ trước:
 
 ```powershell
 python .\AI_PROJECT\Test\test_ai.py --live --limit 5
@@ -34,4 +34,4 @@ Chạy toàn bộ 100 câu bằng:
 python .\AI_PROJECT\Test\test_ai.py --live
 ```
 
-Benchmark live gửi từng câu tới Gemini, dùng quota API và có thể mất vài phút. Kết quả báo độ chính xác theo câu, theo nhóm và độ khớp các trường số tiền, danh mục, loại thu/chi, ngày và cờ ngày mặc định. Mục tiêu 95% được ghi theo kế hoạch của nhóm; kết quả phụ thuộc model và có thể dao động giữa các lần chạy.
+Benchmark live gửi từng câu tới OpenAI API, sử dụng quota và có thể phát sinh chi phí. Kết quả báo độ chính xác theo câu, theo nhóm và độ khớp các trường số tiền, danh mục, loại thu/chi, ngày và cờ ngày mặc định. Mục tiêu 95% được ghi theo kế hoạch của nhóm; kết quả phụ thuộc model và có thể dao động giữa các lần chạy.

@@ -11,7 +11,7 @@ from services.logic.analytics.finance_service import FinanceService
 from services.ai_service import (
     answer_finance_question,
     explain_finance_result,
-    extract_with_gemini,
+    extract_with_openai,
 )
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.repositories import budget_repository as budgets
@@ -250,7 +250,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             data["username"], data["password"], data["display_name"]
         )
     if command == "ai.extract":
-        return extract_with_gemini(data["text"])
+        return extract_with_openai(data["text"])
     if command == "ai.explain":
         return explain_finance_result(data["result"])
 

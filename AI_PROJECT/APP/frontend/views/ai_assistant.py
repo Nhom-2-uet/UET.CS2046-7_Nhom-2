@@ -99,7 +99,7 @@ def render_ai_assistant() -> None:
                 st.session_state["ai_transaction_result"] = None
             else:
                 try:
-                    with st.spinner("Gemini đang phân tích..."):
+                    with st.spinner("AI đang phân tích..."):
                         result = request("ai.extract", {"text": text.strip()})
                     extracted = getattr(result, "transactions", None)
                     if extracted is None and isinstance(result, dict):
@@ -256,7 +256,7 @@ def render_ai_assistant() -> None:
                     st.session_state["ai_answer"] = None
                 else:
                     try:
-                        with st.spinner("Đang tổng hợp số liệu và hỏi Gemini..."):
+                        with st.spinner("Đang tổng hợp số liệu và hỏi trợ lý AI..."):
                             st.session_state["ai_answer"] = request(
                                 "finance.ask", {"question": question.strip()}
                             )

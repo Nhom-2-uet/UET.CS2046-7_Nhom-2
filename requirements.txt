@@ -1,4 +1,4 @@
-google-genai
+requirements.txt
 python-dotenv
 mysql-connector-python
 streamlit
