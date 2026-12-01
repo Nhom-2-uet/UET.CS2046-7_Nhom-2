@@ -11,7 +11,7 @@ from frontend.components.design_system import (
     section_container,
 )
 from frontend.api_client import request
-from frontend.user_state import get_display_name, get_user_id, get_username, set_display_name
+from frontend.user_state import get_display_name, get_user_id, get_value, set_value
 
 
 _ACCOUNT_STYLES = """
@@ -38,7 +38,7 @@ def render_account(on_logout: Callable[[], None]) -> None:
     render_page_header("Account", "Thông tin tài khoản và trạng thái các tùy chọn cá nhân.")
 
     display_name = get_display_name()
-    username = get_username()
+    username = get_value("current_username")
     user_id = get_user_id()
     if not display_name and user_id is None:
         render_empty_state("Chưa có thông tin tài khoản trong phiên đăng nhập này.")
@@ -95,7 +95,7 @@ def render_account(on_logout: Callable[[], None]) -> None:
                     if result is None:
                         st.error("Không tìm thấy tài khoản để cập nhật.")
                     else:
-                        set_display_name(result.display_name)
+                        set_value("current_user_display_name", result.display_name)
                         st.success("Đã cập nhật tên hiển thị.")
                         st.rerun()
                 except Exception as error:
