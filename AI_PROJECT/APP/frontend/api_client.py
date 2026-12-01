@@ -3,6 +3,8 @@
 from datetime import date
 from typing import Any
 
+import streamlit as st
+
 try:
     from APP.router import dispatch
     from APP.frontend.user_state import get_user_id
@@ -12,15 +14,43 @@ except ModuleNotFoundError:
     from user_state import get_user_id
 
 
+_NOTIFICATION_AFFECTING_WRITES = {
+    "transaction.create", "transaction.create_many", "transaction.update",
+    "transaction.delete", "budget.save", "goal.create", "goal.update", "goal.cancel",
+}
+
+
+def _write_succeeded(command: str, result: Any) -> bool:
+    """Respect commands that use None/False to report a missing or failed record."""
+    if command == "transaction.delete":
+        return result is True
+    if command == "transaction.create_many":
+        return bool(result)
+    return result is not None and result is not False
+
+
 def request(command: str, payload: dict[str, Any] | None = None) -> Any:
-    """Send a command through the backend router and return its result."""
+    """Send a command and invalidate the session's derived notice snapshot on writes."""
     request_data = dict(payload or {})
+    user_id = None
     if command.startswith(("transaction.", "budget.", "expense.", "goal.", "finance.")):
         user_id = get_user_id()
         if user_id is None:
             raise ValueError("Vui lòng đăng nhập để thực hiện thao tác này.")
         request_data["user_id"] = user_id
-    return dispatch(command, request_data)
+    result = dispatch(command, request_data)
+    if (
+        user_id is not None
+        and command in _NOTIFICATION_AFFECTING_WRITES
+        and _write_succeeded(command, result)
+    ):
+        snapshot = st.session_state.get("notification_center_snapshot")
+        if isinstance(snapshot, dict) and snapshot.get("user_id") == user_id:
+            st.session_state.pop("notification_center_snapshot", None)
+        run_sources = st.session_state.get("_notification_run_sources")
+        if isinstance(run_sources, dict) and run_sources.get("user_id") == user_id:
+            st.session_state.pop("_notification_run_sources", None)
+    return result
 
 
 def login(username: str, password: str):

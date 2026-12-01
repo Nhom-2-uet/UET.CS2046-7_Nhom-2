@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from frontend.api_client import request
+from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -387,6 +388,22 @@ def render_transactions() -> None:
     except Exception as error:
         records = None
         load_error = error
+
+    selected_month = st.session_state.get("budget_month", date.today().replace(day=1))
+    if not isinstance(selected_month, date):
+        try:
+            selected_month = date.fromisoformat(str(selected_month)[:10])
+        except (TypeError, ValueError):
+            selected_month = date.today()
+    selected_month = selected_month.replace(day=1)
+    notification_sources: dict[str, Any] = {
+        "user_id": get_user_id(),
+        "month": selected_month,
+        "errors": {"transactions": str(load_error)} if load_error is not None else {},
+    }
+    if records is not None:
+        notification_sources["transactions"] = records
+    st.session_state["_notification_run_sources"] = notification_sources
 
     transactions = [_record_dict(record) for record in records] if records is not None else []
     if transactions or load_error is not None:

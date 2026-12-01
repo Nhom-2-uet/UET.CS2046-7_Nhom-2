@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from frontend.api_client import request
+from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -42,6 +43,7 @@ _SAVING_GOALS_STYLES = """
 .goal-amount-caption { color:#8491a3; font-size:.78rem; }
 .goal-card-meta { display:flex; justify-content:space-between; gap:.5rem; margin-top:.45rem; color:#64748b; font-size:.78rem; }
 .goal-card-remaining { margin-top:.25rem; color:#64748b; font-size:.78rem; }
+.goal-completion-note { margin-top:.45rem; color:#64748b; font-size:.78rem; }
 .goal-section-title { margin:1.35rem 0 .2rem; color:#202938; font-size:1.1rem; font-weight:730; }
 .goal-section-caption { margin:0 0 .7rem; color:#8491a3; font-size:.82rem; }
 .goal-empty { padding:.45rem .2rem; text-align:center; }
@@ -121,6 +123,26 @@ def _render_goal_card(goal: Any) -> None:
             f'<strong>{escape(format_vnd(remaining))}</strong></div>',
             unsafe_allow_html=True,
         )
+        if status == "finished":
+            st.caption("Ngày hoàn thành chưa được API Saving Goals cung cấp.")
+        elif status == "active":
+            eligible = progress >= target and target > 0
+            st.button(
+                "Đánh dấu hoàn thành",
+                key=f"goal_complete_unavailable_{_field(goal, 'goal_id')}",
+                disabled=True,
+                help="Backend hiện chưa có API hoàn thành mục tiêu; trạng thái không được thay đổi.",
+                use_container_width=True,
+            )
+            note = (
+                "Đã tích lũy đủ, nhưng backend chưa hỗ trợ lưu trạng thái hoàn thành."
+                if eligible
+                else "Chỉ đủ điều kiện khi tiến độ thực tế đạt mục tiêu; backend hiện chưa có API hoàn thành."
+            )
+            st.markdown(
+                f'<div class="goal-completion-note">{escape(note)}</div>',
+                unsafe_allow_html=True,
+            )
 
 
 def _render_create_form(active_goals: list[Any]) -> None:
@@ -209,15 +231,34 @@ def _render_goal_management(goals: list[Any]) -> None:
 
 def render_saving_goals() -> None:
     st.markdown(_SAVING_GOALS_STYLES, unsafe_allow_html=True)
+    selected_month = st.session_state.get("budget_month", date.today().replace(day=1))
+    selected_month = (
+        selected_month.replace(day=1)
+        if isinstance(selected_month, date)
+        else date.fromisoformat(str(selected_month)[:10]).replace(day=1)
+        if selected_month
+        else date.today().replace(day=1)
+    )
     try:
         with st.spinner("Đang tải mục tiêu..."):
             response = request("goal.list")
     except Exception as error:
+        st.session_state["_notification_run_sources"] = {
+            "user_id": get_user_id(),
+            "month": selected_month,
+            "errors": {"goals": str(error)},
+        }
         render_page_header("Mục tiêu tiết kiệm", "Theo dõi kế hoạch và tiến độ tích lũy của bạn.")
         render_error_state(f"Không tải được mục tiêu: {error}")
         return
 
     goals = response if isinstance(response, (list, tuple)) else []
+    st.session_state["_notification_run_sources"] = {
+        "user_id": get_user_id(),
+        "month": selected_month,
+        "goals": list(goals),
+        "errors": {},
+    }
     valid_goals = [goal for goal in goals if _field(goal, "goal_id") is not None]
     active_goals = [goal for goal in valid_goals if _field(goal, "status") == "active"]
     finished_goals = [goal for goal in valid_goals if _field(goal, "status") == "finished"]
