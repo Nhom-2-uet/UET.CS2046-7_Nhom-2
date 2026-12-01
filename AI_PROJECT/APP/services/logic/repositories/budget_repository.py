@@ -80,6 +80,28 @@ def save_budget_settings(
             raise ValueError("payday phải nằm trong khoảng từ 1 đến 31.")
 
     with _open_cursor() as cursor:
+        # Serialize monthly-budget changes with category-budget updates.
+        cursor.execute("SELECT user_id FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
+        if cursor.fetchone() is None:
+            raise ValueError("Không tìm thấy người dùng.")
+        cursor.execute(
+            """
+            SELECT budget_month, SUM(limit_vnd) AS allocated_vnd
+            FROM category_budgets
+            WHERE user_id = %s
+            GROUP BY budget_month
+            HAVING SUM(limit_vnd) > %s
+            LIMIT 1
+            """,
+            (user_id, monthly_budget_vnd),
+        )
+        over_allocated = cursor.fetchone()
+        if over_allocated is not None:
+            raise ValueError(
+                "Ngân sách tháng không thể thấp hơn tổng hạn mức danh mục đã lưu "
+                f"cho tháng {over_allocated['budget_month']:%m/%Y} "
+                f"({int(over_allocated['allocated_vnd']):,} đ)."
+            )
         # user_id là duy nhất trong bảng:
         # chưa có thì thêm dòng, đã có thì cập nhật ngân sách và ngày nhận tiền.
         cursor.execute(

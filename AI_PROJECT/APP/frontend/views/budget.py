@@ -676,6 +676,24 @@ def render_budget() -> None:
         '<div class="budget-section-caption">Hạn mức theo danh mục được lưu riêng cho từng tháng trong tài khoản của bạn.</div>',
         unsafe_allow_html=True,
     )
+    if "category_budgets" not in errors and "settings" not in errors:
+        allocation = BudgetService.summarize_category_budget_allocation(
+            configured_budget, category_budgets
+        )
+        if allocation["monthly_budget_vnd"] is None:
+            st.info("Hãy thiết lập ngân sách tháng trước khi đặt hạn mức theo danh mục.")
+        elif allocation["over_allocated_vnd"] > 0:
+            st.warning(
+                "Tổng hạn mức các danh mục đang vượt ngân sách tháng "
+                f"{format_vnd(allocation['over_allocated_vnd'])}. Hãy giảm hoặc xóa "
+                "một số hạn mức để tiếp tục phân bổ."
+            )
+        else:
+            st.caption(
+                f"Đã phân bổ {format_vnd(allocation['allocated_vnd'])} / "
+                f"{format_vnd(allocation['monthly_budget_vnd'])}; "
+                f"còn {format_vnd(allocation['remaining_vnd'])} để phân bổ."
+            )
     category_summary = BudgetService.summarize_categories(expense_rows)
     category_totals = category_summary["category_totals"]
     known_names = {
@@ -757,7 +775,18 @@ def render_budget() -> None:
                         st.progress(progress, text=f"{usage:.0%} đã sử dụng")
                     st.caption(f"Tỷ trọng trong chi tiêu tháng: {share:.0%}")
                     action_label = "Chỉnh sửa hạn mức" if limit is not None else "Thiết lập hạn mức"
-                    if st.button(action_label, key=f"{category_editor_key}:open"):
+                    if st.button(
+                        action_label,
+                        key=f"{category_editor_key}:open",
+                        disabled=(
+                            category_id is None
+                            or (configured_budget is None and limit is None)
+                        ),
+                        help=(
+                            "Hãy thiết lập ngân sách tháng trước."
+                            if configured_budget is None and limit is None else None
+                        ),
+                    ):
                         st.session_state[editor_key] = name
                         st.session_state[delete_key] = None
                         st.rerun()

@@ -16,6 +16,21 @@ def _check_month(value: date) -> None:
         raise ValueError("budget_month phải là ngày đầu tiên của tháng.")
 
 
+def _lock_user_and_get_monthly_budget(cursor: Any, user_id: int) -> int:
+    cursor.execute("SELECT user_id FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
+    if cursor.fetchone() is None:
+        raise ValueError("Không tìm thấy người dùng.")
+    cursor.execute(
+        "SELECT monthly_budget_vnd FROM budget_settings WHERE user_id = %s",
+        (user_id,),
+    )
+    row = cursor.fetchone()
+    monthly_budget = int(row["monthly_budget_vnd"]) if row is not None else 0
+    if monthly_budget <= 0:
+        raise ValueError("Hãy thiết lập ngân sách tháng trước khi đặt hạn mức theo danh mục.")
+    return monthly_budget
+
+
 def get_category_budgets(user_id: int, budget_month: date) -> list[dict[str, Any]]:
     _check_positive(user_id, "user_id")
     _check_month(budget_month)
@@ -47,6 +62,7 @@ def save_category_budget(
     _check_month(budget_month)
 
     with open_cursor() as cursor:
+        monthly_budget = _lock_user_and_get_monthly_budget(cursor, user_id)
         cursor.execute(
             """
             SELECT category_id FROM categories
@@ -56,6 +72,22 @@ def save_category_budget(
         )
         if cursor.fetchone() is None:
             raise ValueError("Danh mục chi tiêu không tồn tại hoặc đã bị khóa.")
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(limit_vnd), 0) AS allocated_vnd
+            FROM category_budgets
+            WHERE user_id = %s AND budget_month = %s AND category_id <> %s
+            """,
+            (user_id, budget_month, category_id),
+        )
+        allocated = int(cursor.fetchone()["allocated_vnd"] or 0)
+        if allocated + limit_vnd > monthly_budget:
+            available = max(0, monthly_budget - allocated)
+            raise ValueError(
+                "Tổng hạn mức các danh mục sẽ vượt ngân sách tháng. "
+                f"Các mục khác đã phân bổ {allocated:,} đ; mục này tối đa "
+                f"{available:,} đ trong ngân sách {monthly_budget:,} đ."
+            )
         cursor.execute(
             """
             INSERT INTO category_budgets (user_id, category_id, budget_month, limit_vnd)

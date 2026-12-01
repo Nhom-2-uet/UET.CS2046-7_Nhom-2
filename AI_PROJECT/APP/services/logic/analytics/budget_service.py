@@ -160,6 +160,26 @@ class BudgetService:
         return results
 
     @staticmethod
+    def summarize_category_budget_allocation(
+        monthly_budget: int | None,
+        category_budgets: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compare saved category limits with the user's monthly total budget."""
+        allocated = sum(
+            max(0, int(item.get("limit_vnd", 0) or 0))
+            for item in category_budgets
+        )
+        total = int(monthly_budget) if monthly_budget and monthly_budget > 0 else None
+        remaining = total - allocated if total is not None else None
+        return {
+            "monthly_budget_vnd": total,
+            "allocated_vnd": allocated,
+            "remaining_vnd": remaining,
+            "over_allocated_vnd": max(0, -remaining) if remaining is not None else 0,
+            "is_valid": total is not None and allocated <= total,
+        }
+
+    @staticmethod
     def evaluate_budget_status(
         label: str,
         budget_limit: float,
