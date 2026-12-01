@@ -32,10 +32,10 @@ class NotificationService:
     def build_current_alerts(
         snapshot: dict[str, Any],
         month: date,
-        draft_limits: dict[str, Any] | None = None,
+        category_limits: dict[str, Any] | None = None,
         today: date | None = None,
     ) -> list[dict[str, str]]:
-        """Build notices from budget use, category drafts, and saving goals."""
+        """Build notices from monthly budgets, category limits, and saving goals."""
         alerts: list[dict[str, str]] = []
         errors = snapshot.get("errors", {})
         start_date = month.replace(day=1)
@@ -74,11 +74,11 @@ class NotificationService:
                     "level": "Cần chú ý", "tone": "medium", "rank": "1",
                 })
 
-        if "transactions" not in errors and isinstance(draft_limits, dict):
+        if "transactions" not in errors and isinstance(category_limits, dict):
             normalized = BudgetService.normalize_expense_transactions(matching)
             category_data = BudgetService.summarize_categories(normalized["expense_rows"])
             evaluations = BudgetService.evaluate_category_limits(
-                category_data["category_totals"], draft_limits
+                category_data["category_totals"], category_limits
             )
             for category, result in evaluations.items():
                 usage = result["usage"]
