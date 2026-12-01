@@ -10,7 +10,8 @@ from frontend.components.design_system import (
     render_page_header,
     section_container,
 )
-from frontend.user_state import get_display_name, get_user_id
+from frontend.api_client import request
+from frontend.user_state import get_display_name, get_user_id, get_username, set_display_name
 
 
 _ACCOUNT_STYLES = """
@@ -37,6 +38,7 @@ def render_account(on_logout: Callable[[], None]) -> None:
     render_page_header("Account", "Thông tin tài khoản và trạng thái các tùy chọn cá nhân.")
 
     display_name = get_display_name()
+    username = get_username()
     user_id = get_user_id()
     if not display_name and user_id is None:
         render_empty_state("Chưa có thông tin tài khoản trong phiên đăng nhập này.")
@@ -83,8 +85,21 @@ def render_account(on_logout: Callable[[], None]) -> None:
                 st.markdown(f'<div class="account-field-value">{escape(display_name)}</div>', unsafe_allow_html=True)
             with username_col:
                 st.markdown('<div class="account-field-label">Email / tên đăng nhập</div>', unsafe_allow_html=True)
-                st.markdown('<div class="account-field-value">Chưa có trong session</div>', unsafe_allow_html=True)
-            st.markdown('<div class="account-note">Cập nhật hồ sơ chưa khả dụng: ứng dụng chưa có API đọc hoặc lưu thông tin cá nhân.</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="account-field-value">{escape(username or "Chưa có thông tin")}</div>', unsafe_allow_html=True)
+            with st.form("account_profile_update_form"):
+                updated_name = st.text_input("Tên hiển thị mới", value=display_name, max_chars=100)
+                save_profile = st.form_submit_button("Lưu hồ sơ", type="primary")
+            if save_profile:
+                try:
+                    result = request("profile.update_name", {"display_name": updated_name})
+                    if result is None:
+                        st.error("Không tìm thấy tài khoản để cập nhật.")
+                    else:
+                        set_display_name(result.display_name)
+                        st.success("Đã cập nhật tên hiển thị.")
+                        st.rerun()
+                except Exception as error:
+                    st.error(f"Không cập nhật được hồ sơ: {error}")
 
     st.markdown('<div class="account-section-title">Bảo mật</div>', unsafe_allow_html=True)
     st.markdown('<div class="account-section-caption">Thông tin đăng nhập được giữ riêng tư trong phiên ứng dụng.</div>', unsafe_allow_html=True)
@@ -94,7 +109,26 @@ def render_account(on_logout: Callable[[], None]) -> None:
             '<span class="account-security-mark">✓</span><strong style="color:#202938">Phiên đăng nhập đang hoạt động</strong></div>',
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="account-note">Đổi mật khẩu và quản lý phương thức bảo mật chưa được backend hỗ trợ. Mật khẩu và token không được hiển thị tại đây.</div>', unsafe_allow_html=True)
+        with st.form("account_password_change_form", clear_on_submit=True):
+            old_password = st.text_input("Mật khẩu hiện tại", type="password")
+            new_password = st.text_input("Mật khẩu mới (ít nhất 8 ký tự)", type="password")
+            confirm_password = st.text_input("Nhập lại mật khẩu mới", type="password")
+            change_password = st.form_submit_button("Đổi mật khẩu")
+        if change_password:
+            if new_password != confirm_password:
+                st.error("Hai mật khẩu mới chưa khớp.")
+            else:
+                try:
+                    changed = request("profile.change_password", {
+                        "old_password": old_password,
+                        "new_password": new_password,
+                    })
+                    if changed:
+                        st.success("Đã đổi mật khẩu.")
+                    else:
+                        st.error("Mật khẩu hiện tại không đúng hoặc tài khoản chưa hỗ trợ đổi mật khẩu.")
+                except Exception as error:
+                    st.error(f"Không đổi được mật khẩu: {error}")
 
     st.markdown('<div class="account-section-title">Tùy chọn</div>', unsafe_allow_html=True)
     with section_container():

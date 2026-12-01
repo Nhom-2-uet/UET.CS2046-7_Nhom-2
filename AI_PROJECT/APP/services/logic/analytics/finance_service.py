@@ -1,7 +1,83 @@
 import pandas as pd
 from typing import Dict, Any
+from datetime import date, datetime
 
 class FinanceService:
+
+     @staticmethod
+     def summarize_transaction_rows(transactions):
+        """Calculate totals for already-filtered transaction rows."""
+        income = 0
+        expense = 0
+        for item in transactions:
+            if isinstance(item, dict):
+                kind = item.get("transaction_type", item.get("type"))
+                amount = item.get("amount_vnd", item.get("amount", 0))
+            else:
+                kind = getattr(item, "transaction_type", getattr(item, "type", None))
+                amount = getattr(item, "amount_vnd", getattr(item, "amount", 0))
+            try:
+                amount = int(amount or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if amount < 0:
+                continue
+            if kind == "income":
+                income += amount
+            elif kind == "expense":
+                expense += amount
+        return {
+            "total_income": income,
+            "total_expense": expense,
+            "net_balance": income - expense,
+            "transaction_count": len(transactions),
+        }
+
+     @staticmethod
+     def dashboard_daily_totals(transactions):
+        """Aggregate valid dated transactions for dashboard line charts."""
+        totals: dict[tuple[date, str], int] = {}
+        for item in transactions:
+            if isinstance(item, dict):
+                raw_date = item.get("transaction_date", item.get("date"))
+                kind = item.get("transaction_type", item.get("type"))
+                raw_amount = item.get("amount_vnd", item.get("amount"))
+            else:
+                raw_date = getattr(item, "transaction_date", getattr(item, "date", None))
+                kind = getattr(item, "transaction_type", getattr(item, "type", None))
+                raw_amount = getattr(item, "amount_vnd", getattr(item, "amount", None))
+            if isinstance(raw_date, datetime):
+                transaction_date = raw_date.date()
+            elif isinstance(raw_date, date):
+                transaction_date = raw_date
+            else:
+                try:
+                    transaction_date = date.fromisoformat(str(raw_date)[:10])
+                except (TypeError, ValueError):
+                    continue
+            if kind not in {"income", "expense"}:
+                continue
+            try:
+                amount = int(raw_amount)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if amount < 0:
+                continue
+            key = (transaction_date, kind)
+            totals[key] = totals.get(key, 0) + amount
+        return [
+            {"date": transaction_date, "type": kind, "amount": amount}
+            for (transaction_date, kind), amount in sorted(totals.items())
+        ]
+
+     @staticmethod
+     def daily_expense_totals(expense_rows):
+        totals: dict[date, int] = {}
+        for row in expense_rows:
+            day = row.get("date")
+            if isinstance(day, date):
+                totals[day] = totals.get(day, 0) + int(row.get("amount", 0))
+        return [{"date": day, "amount": amount} for day, amount in sorted(totals.items())]
 
      @staticmethod
      def _prepare_df(transactions: list[Dict[str, Any]]) -> pd.DataFrame:

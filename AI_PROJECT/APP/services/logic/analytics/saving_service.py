@@ -4,6 +4,31 @@ from typing import Dict, Any
 
 class SavingService:
     @staticmethod
+    def goal_progress_metrics(target_amount_vnd: int, progress_vnd: int) -> Dict[str, Any]:
+        """Calculate display-ready saving progress and completion eligibility."""
+        target = max(0, int(target_amount_vnd or 0))
+        progress = int(progress_vnd or 0)
+        return {
+            "remaining_vnd": max(target - progress, 0),
+            "progress_ratio": max(0.0, min(progress / target, 1.0)) if target else 0.0,
+            "can_complete": target > 0 and progress >= target,
+        }
+
+    @staticmethod
+    def summarize_goals(goals: list[Any]) -> Dict[str, Any]:
+        """Aggregate saved amounts, targets, and goal status counts."""
+        valid = [goal for goal in goals if _goal_value(goal, "goal_id") is not None]
+        active = [goal for goal in valid if _goal_value(goal, "status") == "active"]
+        return {
+            "total_saved_vnd": sum(int(_goal_value(goal, "progress_vnd", 0) or 0) for goal in valid),
+            "total_target_vnd": sum(max(0, int(_goal_value(goal, "target_amount_vnd", 0) or 0)) for goal in valid),
+            "active_count": len(active),
+            "active_goals": active,
+            "finished_count": sum(_goal_value(goal, "status") == "finished" for goal in valid),
+            "valid_goals": valid,
+        }
+
+    @staticmethod
     def evaluate_saving_goal(
         goal_name: str, 
         target_amount: float, 
@@ -63,3 +88,9 @@ class SavingService:
             "required_per_month": monthly_needed,
             "status": status
         }
+
+
+def _goal_value(goal: Any, name: str, default: Any = None) -> Any:
+    if isinstance(goal, dict):
+        return goal.get(name, default)
+    return getattr(goal, name, default)

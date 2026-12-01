@@ -5,6 +5,7 @@ from datetime import date, datetime
 from difflib import SequenceMatcher
 from typing import Any
 
+from services.logic.analytics.budget_service import BudgetService
 from services.logic.analytics.saving_service import SavingService
 
 
@@ -28,6 +29,89 @@ def _as_date(value: Any) -> date:
 
 
 class InsightService:
+    @staticmethod
+    def analyze_monthly_budget(
+        transactions: list[Any],
+        monthly_budget_vnd: int,
+        month: int,
+        year: int,
+        today: date | None = None,
+    ) -> dict[str, Any]:
+        """Summarize actual spending and give rule-based monthly budget feedback."""
+        if not 1 <= month <= 12 or year < 1:
+            raise ValueError("Tháng hoặc năm không hợp lệ.")
+        if monthly_budget_vnd < 0:
+            raise ValueError("Ngân sách tháng không được âm.")
+
+        current_date = today or date.today()
+        expense_rows = [
+            item for item in transactions
+            if _value(item, "transaction_type", _value(item, "type")) == "expense"
+        ]
+        spent = sum(
+            int(_value(item, "amount_vnd", _value(item, "amount", 0)) or 0)
+            for item in expense_rows
+        )
+        insights: list[dict[str, str]] = []
+        if not expense_rows:
+            insights.append({
+                "level": "info",
+                "text": "Chưa có giao dịch chi tiêu trong tháng này để phân tích.",
+            })
+
+        if monthly_budget_vnd > 0:
+            budget_status = BudgetService.evaluate_monthly_limit(monthly_budget_vnd, spent)
+            used_percent = budget_status["usage"] or 0
+            if budget_status["status"] == "EXCEEDED" and spent > monthly_budget_vnd:
+                insights.append({
+                    "level": "error",
+                    "text": f"Bạn đã vượt ngân sách tháng {spent - monthly_budget_vnd:,} VND.",
+                })
+            elif budget_status["status"] in {"EXCEEDED", "WARNING"}:
+                insights.append({
+                    "level": "warning",
+                    "text": f"Bạn đã dùng {used_percent:.0%} ngân sách, còn {monthly_budget_vnd - spent:,} VND.",
+                })
+            else:
+                insights.append({
+                    "level": "success",
+                    "text": f"Bạn đã dùng {used_percent:.0%} ngân sách, còn {monthly_budget_vnd - spent:,} VND.",
+                })
+            if (year, month) == (current_date.year, current_date.month):
+                forecast = InsightService.forecast_monthly_spending(
+                    spent, monthly_budget_vnd, today=current_date
+                )
+                if forecast["status"] == "LIKELY_TO_EXCEED":
+                    insights.append({
+                        "level": "warning",
+                        "text": (
+                            "Theo tốc độ chi hiện tại, tổng chi có thể khoảng "
+                            f"{int(forecast['projected_total']):,} VND, cao hơn ngân sách."
+                        ),
+                    })
+        else:
+            insights.append({
+                "level": "info",
+                "text": "Bạn chưa thiết lập ngân sách tháng nên chưa thể so sánh tổng chi với hạn mức.",
+            })
+
+        category_totals: dict[str, int] = {}
+        for item in expense_rows:
+            name = _value(item, "category_name", _value(item, "category")) or "Khác"
+            amount = int(_value(item, "amount_vnd", _value(item, "amount", 0)) or 0)
+            category_totals[name] = category_totals.get(name, 0) + amount
+        if category_totals:
+            name, amount = max(category_totals.items(), key=lambda entry: entry[1])
+            insights.append({
+                "level": "info",
+                "text": f"Danh mục chi nhiều nhất là {name}: {amount:,} VND.",
+            })
+        return {
+            "spent_vnd": spent,
+            "budget_vnd": monthly_budget_vnd or None,
+            "insights": insights,
+        }
+
     @staticmethod
     def classify_required_expense(
         expense: Any,

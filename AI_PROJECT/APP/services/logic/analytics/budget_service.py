@@ -1,8 +1,164 @@
+from datetime import date, datetime
+import unicodedata
 from typing import Any
 from services.logic.analytics.finance_service import FinanceService
 
 
+def _format_vnd(amount: int | float) -> str:
+    return f"{amount:,.0f} đ".replace(",", ".")
+
+
 class BudgetService:
+    @staticmethod
+    def analyze_required_expenses(expenses: list[Any]) -> dict[str, Any]:
+        """Validate, total, and prioritize required expenses for presentation."""
+        valid = [item for item in expenses if getattr(item, "status", None) in {"unpaid", "paid", "cancelled"}]
+        invalid_count = len(expenses) - len(valid)
+        unpaid_total = sum(
+            max(0, int(getattr(item, "amount_vnd", 0) or 0))
+            for item in valid if item.status == "unpaid"
+        )
+
+        return {
+            "valid_expenses": valid,
+            "invalid_count": invalid_count,
+            "unpaid_total": unpaid_total,
+        }
+
+    @staticmethod
+    def order_required_expenses(expenses: list[Any]) -> list[Any]:
+        """Prioritize housing and travel obligations in the required-expense list."""
+        def sort_key(item: Any) -> tuple[int, str, int]:
+            name = str(getattr(item, "name", "")).casefold()
+            normalized = "".join(
+                char for char in unicodedata.normalize("NFKD", name)
+                if not unicodedata.combining(char)
+            )
+            if any(word in normalized for word in ("tien tro", "tien nha", "phong tro", "nha tro")):
+                priority = 0
+            elif any(word in normalized for word in ("di lai", "di chuyen", "xe om")):
+                priority = 1
+            elif normalized.strip() in {"khac", "other"}:
+                priority = 3
+            else:
+                priority = 2
+            return priority, name, int(getattr(item, "expense_id", 0) or 0)
+
+        ranked = sorted(expenses, key=sort_key)
+        rent = [item for item in ranked if sort_key(item)[0] == 0]
+        travel = [item for item in ranked if sort_key(item)[0] == 1]
+        others = [item for item in ranked if sort_key(item)[0] not in {0, 1}]
+        if rent and travel:
+            return [rent[0], travel[0], *rent[1:], *travel[1:], *others]
+        return ranked
+
+    @staticmethod
+    def sum_for_date(expense_rows: list[dict[str, Any]], selected_date: date) -> int:
+        return sum(int(row["amount"]) for row in expense_rows if row.get("date") == selected_date)
+
+    @staticmethod
+    def daily_limit_for_date(settings: Any, selected_date: date) -> int:
+        """Choose the configured weekday or weekend limit for a date."""
+        field = "weekend_daily_limit_vnd" if selected_date.weekday() >= 5 else "weekday_daily_limit_vnd"
+        value = getattr(settings, field, 0) if settings is not None else 0
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    @staticmethod
+    def normalize_expense_transactions(transactions: list[Any]) -> dict[str, Any]:
+        """Validate transaction rows and aggregate expense amounts for a period."""
+        rows: list[dict[str, Any]] = []
+        skipped = 0
+        for item in transactions:
+            kind = getattr(item, "transaction_type", None)
+            if isinstance(item, dict):
+                kind = item.get("transaction_type")
+            if kind == "income":
+                continue
+            raw_date = item.get("transaction_date") if isinstance(item, dict) else getattr(item, "transaction_date", None)
+            amount = item.get("amount_vnd") if isinstance(item, dict) else getattr(item, "amount_vnd", None)
+            category = item.get("category_name") if isinstance(item, dict) else getattr(item, "category_name", None)
+            if isinstance(raw_date, datetime):
+                raw_date = raw_date.date()
+            elif isinstance(raw_date, str):
+                try:
+                    raw_date = date.fromisoformat(raw_date[:10])
+                except ValueError:
+                    raw_date = None
+            if kind != "expense" or not isinstance(raw_date, date) or isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+                skipped += 1
+                continue
+            rows.append({"date": raw_date, "amount": amount, "category": category})
+        return {"expense_rows": rows, "total_expense": sum(row["amount"] for row in rows), "skipped": skipped}
+
+    @staticmethod
+    def summarize_categories(expense_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Aggregate category totals, shares, and unassigned expense amounts."""
+        totals: dict[str, int] = {}
+        unassigned = 0
+        for row in expense_rows:
+            category = row.get("category")
+            if isinstance(category, str) and category.strip():
+                totals[category] = totals.get(category, 0) + int(row["amount"])
+            else:
+                unassigned += int(row["amount"])
+        total = sum(totals.values())
+        return {
+            "category_totals": totals,
+            "total_categorized": total,
+            "unassigned_total": unassigned,
+            "shares": {name: amount / total if total else 0 for name, amount in totals.items()},
+        }
+
+    @classmethod
+    def evaluate_monthly_limit(cls, monthly_budget: int | None, spent: int) -> dict[str, Any]:
+        """Return monthly budget status and display-independent metrics."""
+        if monthly_budget is None or monthly_budget <= 0:
+            return {"budget": None, "spent": spent, "remaining": None, "usage": None, "status": "UNSET"}
+        result = cls.evaluate_budget_status("Ngân sách tháng", monthly_budget, spent)
+        return {
+            "budget": monthly_budget,
+            "spent": spent,
+            "remaining": int(result["remaining_amount"]),
+            "usage": result["usage_percentage"] / 100,
+            "status": result["status"],
+        }
+
+    @classmethod
+    def evaluate_daily_limit(cls, daily_limit: int, spent: int) -> dict[str, Any]:
+        return cls.evaluate_budget_status("Chi tiêu hôm nay", daily_limit, spent, warning_threshold=80)
+
+    @classmethod
+    def evaluate_category_limits(
+        cls, category_totals: dict[str, int], limits: dict[str, int]
+    ) -> dict[str, dict[str, Any]]:
+        """Evaluate draft category limits and their warning bands."""
+        results = {}
+        for category, raw_limit in limits.items():
+            limit = int(raw_limit)
+            if limit <= 0:
+                continue
+            spent = category_totals.get(category, 0)
+            usage = spent / limit
+            results[category] = {
+                "spent": spent,
+                "limit": limit,
+                "remaining": limit - spent,
+                "usage": usage,
+                "status": "EXCEEDED" if usage >= 1 else "WARNING" if usage >= 0.7 else "SAFE",
+                "band": "EXCEEDED" if usage >= 1 else "WARNING" if usage >= 0.9 else "NEAR" if usage >= 0.7 else "SAFE",
+                "progress": min(max(usage, 0), 1),
+                "notice": (
+                    f"{category}: đã vượt hạn mức nháp {_format_vnd(spent - limit)}."
+                    if usage >= 1 else
+                    f"{category}: đã dùng {usage:.0%} hạn mức nháp."
+                    if usage >= 0.8 else None
+                ),
+            }
+        return results
+
     @staticmethod
     def evaluate_budget_status(
         label: str,

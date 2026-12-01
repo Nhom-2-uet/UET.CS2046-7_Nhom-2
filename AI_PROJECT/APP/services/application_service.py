@@ -8,6 +8,7 @@ from typing import Any
 
 from APP.services import user_service
 from services.logic.analytics.finance_service import FinanceService
+from services.logic.analytics.insight_service import InsightService
 from services.ai_service import (
     answer_finance_question,
     explain_finance_result,
@@ -249,6 +250,14 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         return user_service.create_user(
             data["username"], data["password"], data["display_name"]
         )
+    if command == "profile.update_name":
+        return user_service.update_display_name(
+            int(data["user_id"]), data["display_name"]
+        )
+    if command == "profile.change_password":
+        return user_service.change_password(
+            int(data["user_id"]), data["old_password"], data["new_password"]
+        )
     if command == "ai.extract":
         return extract_with_openai(data["text"])
     if command == "ai.explain":
@@ -259,7 +268,8 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         "transaction.create_many", "transaction.update", "transaction.delete",
         "budget.get", "budget.save", "expense.list", "expense.create",
         "expense.update", "expense.delete", "goal.list", "goal.create",
-        "goal.update", "goal.cancel", "finance.ask", "finance.summary",
+        "goal.update", "goal.cancel", "goal.complete", "goal.history",
+        "finance.ask", "finance.summary", "finance.budget_insight",
     }
     if command not in user_commands:
         raise ValueError(f"Lệnh không được hỗ trợ: {command}")
@@ -318,6 +328,15 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         )
     if command == "goal.cancel":
         return goals.cancel_saving_goal(user_id, data["goal_id"])
+    if command == "goal.complete":
+        return goals.complete_saving_goal(user_id, int(data["goal_id"]))
+    if command == "goal.history":
+        return goals.get_daily_progress_history(
+            user_id,
+            int(data["goal_id"]),
+            data.get("start_date"),
+            data.get("end_date"),
+        )
     if command == "finance.ask":
         return _build_finance_answer(data["question"], user_id)
     if command == "finance.summary":
@@ -326,4 +345,17 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         records = list_transactions(user_id, start_date, end_date)
         summary = FinanceService.summarize_transactions(records)
         return {"transactions": records, **summary}
+    if command == "finance.budget_insight":
+        month = int(data["month"])
+        year = int(data["year"])
+        if not 1 <= month <= 12 or year < 1:
+            raise ValueError("Tháng hoặc năm không hợp lệ.")
+        start = date(year, month, 1)
+        end = date(year + (month == 12), month % 12 + 1, 1)
+        records = list_transactions(user_id, start, date.fromordinal(end.toordinal() - 1))
+        settings = budgets.get_budget_settings(user_id)
+        configured_budget = int(settings.monthly_budget_vnd) if settings else 0
+        return InsightService.analyze_monthly_budget(
+            records, configured_budget, month, year
+        )
     raise ValueError(f"Lệnh không được hỗ trợ: {command}")

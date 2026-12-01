@@ -11,6 +11,8 @@ import streamlit as st
 
 from frontend.api_client import request
 from frontend.user_state import get_user_id
+from services.logic.analytics.budget_service import BudgetService
+from services.logic.analytics.finance_service import FinanceService
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -79,39 +81,14 @@ def _amount(value: Any) -> int | None:
     return parsed if parsed >= 0 else None
 
 
-def _status_view(usage: float | None) -> tuple[str, str, str]:
-    if usage is None:
-        return "Chưa thiết lập ngân sách", "budget-status-neutral", "Chưa có hạn mức tháng"
-    if usage >= 1:
-        return "Đã vượt ngân sách", "budget-status-danger", "Chi tiêu đã vượt hạn mức"
-    if usage >= 0.8:
-        return "Sắp chạm hạn mức", "budget-status-warning", "Chi tiêu đang gần hạn mức"
-    return "Trong ngân sách", "budget-status-ok", "Chi tiêu đang trong mức cho phép"
-
-
-def _transaction_values(
-    transactions: list[Any],
-) -> tuple[int, list[dict[str, Any]], int]:
-    """Normalize actual expense transactions for monthly totals and charts."""
-    rows: list[dict[str, Any]] = []
-    skipped = 0
-    for item in transactions:
-        transaction_type = getattr(item, "transaction_type", None)
-        transaction_date = getattr(item, "transaction_date", None)
-        amount = _amount(getattr(item, "amount_vnd", None))
-        if transaction_type == "income":
-            continue
-        if transaction_type != "expense" or amount is None or not isinstance(transaction_date, date):
-            skipped += 1
-            continue
-        rows.append(
-            {
-                "date": transaction_date,
-                "amount": amount,
-                "category": getattr(item, "category_name", None),
-            }
-        )
-    return sum(row["amount"] for row in rows), rows, skipped
+def _status_presentation(status: str) -> tuple[str, str, str]:
+    """Map business status codes to screen labels and CSS classes."""
+    return {
+        "UNSET": ("Chưa thiết lập ngân sách", "budget-status-neutral", "Chưa có hạn mức tháng"),
+        "EXCEEDED": ("Đã vượt ngân sách", "budget-status-danger", "Chi tiêu đã vượt hạn mức"),
+        "WARNING": ("Sắp chạm hạn mức", "budget-status-warning", "Chi tiêu đang gần hạn mức"),
+        "SAFE": ("Trong ngân sách", "budget-status-ok", "Chi tiêu đang trong mức cho phép"),
+    }.get(status, ("Không xác định", "budget-status-neutral", ""))
 
 
 def _render_settings(settings: Any) -> None:
@@ -185,24 +162,6 @@ def _render_settings(settings: Any) -> None:
 
 def _category_budget_state_key(user_id: int | None, selected_month: date) -> str:
     return f"category_budget_drafts:{user_id or 'anonymous'}:{selected_month:%Y-%m}"
-
-
-def _required_expense_sort_key(item: Any) -> tuple[int, str, int]:
-    """Keep the two requested expense types in the first row and 'other' last."""
-    name = str(getattr(item, "name", "")).casefold()
-    normalized = "".join(
-        char for char in unicodedata.normalize("NFKD", name)
-        if not unicodedata.combining(char)
-    )
-    if "tien tro" in normalized or "tien nha" in normalized or "phong tro" in normalized or "nha tro" in normalized:
-        priority = 0
-    elif "di lai" in normalized or "di chuyen" in normalized or "xe om" in normalized:
-        priority = 1
-    elif normalized.strip() in {"khac", "other"}:
-        priority = 3
-    else:
-        priority = 2
-    return priority, name, int(getattr(item, "expense_id", 0) or 0)
 
 
 def _category_icon(name: str) -> str:
@@ -305,18 +264,11 @@ def _render_required_expenses(all_expenses: list[Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    valid_expenses = [
-        item
-        for item in all_expenses
-        if getattr(item, "status", None) in EXPENSE_STATUS_LABELS
-    ]
-    if len(valid_expenses) < len(all_expenses):
+    expense_summary = BudgetService.analyze_required_expenses(all_expenses)
+    valid_expenses = expense_summary["valid_expenses"]
+    if expense_summary["invalid_count"]:
         st.warning("Một số khoản chi bị ẩn vì dữ liệu trạng thái không hợp lệ hoặc còn thiếu.")
-    unpaid_total = sum(
-        _amount(getattr(item, "amount_vnd", None)) or 0
-        for item in valid_expenses
-        if item.status == "unpaid"
-    )
+    unpaid_total = expense_summary["unpaid_total"]
     header, total_col, expand_col = st.columns([4, 1.5, 1])
     with header:
         st.markdown("**🗓️  Khoản chi cố định**")
@@ -376,20 +328,7 @@ def _render_required_expenses(all_expenses: list[Any]) -> None:
         render_empty_state("Không có khoản chi phù hợp với trạng thái đã chọn.")
         return
 
-    ranked_expenses = sorted(visible_expenses, key=_required_expense_sort_key)
-    rent_expenses = [item for item in ranked_expenses if _required_expense_sort_key(item)[0] == 0]
-    travel_expenses = [item for item in ranked_expenses if _required_expense_sort_key(item)[0] == 1]
-    other_expenses = [
-        item for item in ranked_expenses
-        if _required_expense_sort_key(item)[0] not in {0, 1}
-    ]
-    if rent_expenses and travel_expenses:
-        ordered_expenses = [
-            rent_expenses[0], travel_expenses[0],
-            *rent_expenses[1:], *travel_expenses[1:], *other_expenses,
-        ]
-    else:
-        ordered_expenses = ranked_expenses
+    ordered_expenses = BudgetService.order_required_expenses(visible_expenses)
     expense_columns = st.columns(2, gap="medium")
     for index, item in enumerate(ordered_expenses):
         due_date = getattr(item, "due_date", None)
@@ -577,15 +516,19 @@ def render_budget() -> None:
     if "settings" not in errors:
         _render_settings(settings)
 
-    monthly_spending, expense_rows, skipped_transactions = _transaction_values(transactions)
+    transaction_summary = BudgetService.normalize_expense_transactions(transactions)
+    monthly_spending = transaction_summary["total_expense"]
+    expense_rows = transaction_summary["expense_rows"]
+    skipped_transactions = transaction_summary["skipped"]
     if skipped_transactions and "transactions" not in errors:
         st.warning(
             f"Đã bỏ qua {skipped_transactions} giao dịch chi thiếu ngày, loại hoặc số tiền hợp lệ."
         )
-    configured_budget = _amount(getattr(settings, "monthly_budget_vnd", None)) if settings else None
-    configured_budget = configured_budget if configured_budget and configured_budget > 0 else None
-    remaining = configured_budget - monthly_spending if configured_budget is not None else None
-    usage = monthly_spending / configured_budget if configured_budget is not None else None
+    raw_budget = _amount(getattr(settings, "monthly_budget_vnd", None)) if settings else None
+    configured_budget = raw_budget if raw_budget and raw_budget > 0 else None
+    monthly_limit = BudgetService.evaluate_monthly_limit(configured_budget, monthly_spending)
+    remaining = monthly_limit["remaining"]
+    usage = monthly_limit["usage"]
     if "settings" in errors:
         status_label, status_class, status_message = (
             "Không tải được thiết lập", "budget-status-neutral", ""
@@ -595,7 +538,7 @@ def render_budget() -> None:
             "Không tải được giao dịch", "budget-status-neutral", ""
         )
     else:
-        status_label, status_class, status_message = _status_view(usage)
+        status_label, status_class, status_message = _status_presentation(monthly_limit["status"])
 
     st.markdown(
         '<div class="budget-section-title">Tổng quan ngân sách tháng</div>',
@@ -642,24 +585,17 @@ def render_budget() -> None:
 
             today = date.today()
             if settings and "transactions" not in errors and selected_month == today.replace(day=1):
-                today_limit = _amount(
-                    getattr(
-                        settings,
-                        "weekend_daily_limit_vnd" if today.weekday() >= 5 else "weekday_daily_limit_vnd",
-                        0,
-                    )
-                ) or 0
-                today_spending = sum(
-                    row["amount"] for row in expense_rows if row["date"] == today
-                )
+                today_limit = BudgetService.daily_limit_for_date(settings, today)
+                today_spending = BudgetService.sum_for_date(expense_rows, today)
                 if today_limit > 0:
+                    daily_limit = BudgetService.evaluate_daily_limit(today_limit, today_spending)
                     st.caption(
                         f"Hôm nay: {format_vnd(today_spending)} / {format_vnd(today_limit)}"
                     )
-                    st.progress(min(today_spending / today_limit, 1.0))
-                    if today_spending >= today_limit:
+                    st.progress(min(daily_limit["usage_percentage"] / 100, 1.0))
+                    if daily_limit["status"] == "EXCEEDED":
                         st.warning("Chi tiêu hôm nay đã chạm hoặc vượt hạn mức.")
-                    elif today_spending / today_limit >= 0.8:
+                    elif daily_limit["status"] == "WARNING":
                         st.warning("Chi tiêu hôm nay đang gần hạn mức.")
                 else:
                     st.caption("Chưa đặt hạn mức chi tiêu ngày cho hôm nay.")
@@ -672,12 +608,7 @@ def render_budget() -> None:
             elif not expense_rows:
                 render_empty_state("Chưa có giao dịch chi tiêu trong tháng đã chọn.")
             else:
-                daily = (
-                    pd.DataFrame(expense_rows)
-                    .groupby("date", as_index=False)["amount"]
-                    .sum()
-                    .sort_values("date")
-                )
+                daily = pd.DataFrame(FinanceService.daily_expense_totals(expense_rows))
                 chart = px.bar(
                     daily,
                     x="date",
@@ -713,13 +644,8 @@ def render_budget() -> None:
         '<div class="budget-section-caption">Hạn mức chi tiêu theo danh mục là số tiền tối đa bạn dự định chi cho từng nhóm, như ăn uống, mua sắm hoặc giải trí. Hạn mức này chỉ lưu tạm trong phiên, chưa được lưu vào hệ thống.</div>',
         unsafe_allow_html=True,
     )
-    category_totals: dict[str, int] = {}
-    for row in expense_rows:
-        category_name = row["category"]
-        if isinstance(category_name, str) and category_name.strip():
-            category_totals[category_name] = (
-                category_totals.get(category_name, 0) + row["amount"]
-            )
+    category_summary = BudgetService.summarize_categories(expense_rows)
+    category_totals = category_summary["category_totals"]
     known_names = {
         item.get("name")
         for item in categories
@@ -732,12 +658,8 @@ def render_budget() -> None:
     delete_key = f"{state_key}:delete"
     st.session_state.setdefault(editor_key, None)
     st.session_state.setdefault(delete_key, None)
-    total_spending = sum(category_totals.values())
-    unassigned_spending = sum(
-        row["amount"]
-        for row in expense_rows
-        if not isinstance(row["category"], str) or not row["category"].strip()
-    )
+    unassigned_spending = category_summary["unassigned_total"]
+    category_evaluations = BudgetService.evaluate_category_limits(category_totals, draft_limits)
     if "transactions" in errors:
         render_empty_state("Không thể hiển thị chi tiêu theo danh mục vì API giao dịch đang lỗi.")
     elif not names:
@@ -750,11 +672,12 @@ def render_budget() -> None:
         category_columns = st.columns(2)
         for index, name in enumerate(names):
             spent = category_totals.get(name, 0)
-            share = spent / total_spending if total_spending else 0
             limit = draft_limits.get(name)
-            usage = spent / limit if limit else None
-            remaining = limit - spent if limit is not None else None
-            progress = min(max(usage or 0, 0), 1)
+            evaluation = category_evaluations.get(name)
+            usage = evaluation["usage"] if evaluation else None
+            remaining = evaluation["remaining"] if evaluation else None
+            progress = evaluation["progress"] if evaluation else 0.0
+            share = category_summary["shares"].get(name, 0)
             category_editor_key = f"{editor_key}:{index}"
             category_delete_key = f"{delete_key}:{index}"
             with category_columns[index % 2]:
@@ -775,11 +698,11 @@ def render_budget() -> None:
                             st.caption(f"Vượt hạn mức: {format_vnd(abs(remaining))}")
                         else:
                             st.caption(f"Còn lại: {format_vnd(remaining or 0)}")
-                        if usage is not None and usage >= 1:
+                        if evaluation and evaluation["band"] == "EXCEEDED":
                             st.error(f"Đã vượt hạn mức {usage:.0%}.")
-                        elif usage is not None and usage >= 0.9:
+                        elif evaluation and evaluation["band"] == "WARNING":
                             st.warning(f"Sắp vượt hạn mức · đã dùng {usage:.0%}.")
-                        elif usage is not None and usage >= 0.7:
+                        elif evaluation and evaluation["band"] == "NEAR":
                             st.warning(f"Đang tiến gần hạn mức · đã dùng {usage:.0%}.")
                         else:
                             st.caption(f"Đã sử dụng {usage:.0%} hạn mức.")
@@ -803,6 +726,33 @@ def render_budget() -> None:
 
     with section_container():
         st.markdown("**✨  Nhận xét ngân sách**")
-        st.caption(
-            "Chưa có API phân tích nhận xét hoặc cảnh báo ngân sách. Khi backend cung cấp dữ liệu, khu vực này có thể hiển thị insight theo giao dịch thực tế."
-        )
+        if "transactions" in errors:
+            st.caption("Chưa thể phân tích vì không tải được giao dịch tháng này.")
+        else:
+            try:
+                insight_result = request("finance.budget_insight", {
+                    "month": selected_month.month,
+                    "year": selected_month.year,
+                })
+                for insight in insight_result.get("insights", []):
+                    level = insight.get("level")
+                    message = insight.get("text", "")
+                    if level == "error":
+                        st.error(message)
+                    elif level == "warning":
+                        st.warning(message)
+                    elif level == "success":
+                        st.success(message)
+                    else:
+                        st.info(message)
+                draft_alerts = [
+                    result["notice"]
+                    for result in category_evaluations.values()
+                    if result["notice"]
+                ]
+                for alert in draft_alerts:
+                    st.warning(alert)
+                if not insight_result.get("insights") and not draft_alerts:
+                    st.caption("Chưa có đủ dữ liệu để đưa ra nhận xét.")
+            except Exception as error:
+                st.caption(f"Không tải được nhận xét ngân sách: {error}")

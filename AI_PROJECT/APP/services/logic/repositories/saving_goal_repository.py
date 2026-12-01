@@ -283,6 +283,39 @@ def set_saving_goal_status(
         return _row_to_goal(row) if row is not None else None
 
 
+def complete_saving_goal(user_id: int, goal_id: int) -> SavingGoal | None:
+    """Complete an active goal only when its persisted progress reached target."""
+    _check_positive(user_id, "user_id")
+    _check_positive(goal_id, "goal_id")
+    with _open_cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT status, target_amount_vnd, progress_vnd
+            FROM saving_goals
+            WHERE goal_id = %s AND user_id = %s
+            FOR UPDATE
+            """,
+            (goal_id, user_id),
+        )
+        current = cursor.fetchone()
+        if current is None:
+            return None
+        if current["status"] != "active":
+            raise ValueError("Chỉ có thể hoàn thành mục tiêu đang thực hiện.")
+        if current["progress_vnd"] < current["target_amount_vnd"]:
+            raise ValueError("Tiến độ thực tế chưa đạt số tiền mục tiêu.")
+        cursor.execute(
+            "UPDATE saving_goals SET status = 'finished' WHERE goal_id = %s AND user_id = %s",
+            (goal_id, user_id),
+        )
+        cursor.execute(
+            GOAL_COLUMNS + " WHERE goal_id = %s AND user_id = %s",
+            (goal_id, user_id),
+        )
+        row = cursor.fetchone()
+        return _row_to_goal(row) if row is not None else None
+
+
 def cancel_saving_goal(user_id: int, goal_id: int) -> SavingGoal | None:
     """Hủy một mục tiêu đang chạy/tạm dừng; giữ nguyên tiến độ và lịch sử."""
     return set_saving_goal_status(

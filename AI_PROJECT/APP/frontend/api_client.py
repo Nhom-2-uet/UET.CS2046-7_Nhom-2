@@ -17,6 +17,7 @@ except ModuleNotFoundError:
 _NOTIFICATION_AFFECTING_WRITES = {
     "transaction.create", "transaction.create_many", "transaction.update",
     "transaction.delete", "budget.save", "goal.create", "goal.update", "goal.cancel",
+    "goal.complete",
 }
 
 

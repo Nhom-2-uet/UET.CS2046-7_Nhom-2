@@ -1,13 +1,14 @@
 """Personal finance overview rendered from the existing finance summary API."""
 
 from datetime import date, datetime, timedelta
-from typing import Any, TypedDict
+from typing import Any
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
 from frontend.api_client import request
+from services.logic.analytics.finance_service import FinanceService
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -36,13 +37,6 @@ _DASHBOARD_STYLES = """
 """
 
 
-class _TransactionFrameRow(TypedDict):
-    date: pd.Timestamp
-    type: str
-    amount: float
-    category: object
-
-
 def _field(item: Any, name: str, default: Any = None) -> Any:
     """Read a response field from either a dict or the backend dataclass."""
     if isinstance(item, dict):
@@ -53,30 +47,6 @@ def _field(item: Any, name: str, default: Any = None) -> Any:
 def _as_records(value: Any) -> list[Any]:
     """Normalize possibly missing list fields without assuming response shape."""
     return value if isinstance(value, list) else []
-
-
-def _transaction_frame(records: list[Any]) -> pd.DataFrame:
-    """Build a chart-ready frame, dropping rows missing required chart fields."""
-    rows: list[_TransactionFrameRow] = []
-    for item in records:
-        raw_date = _field(item, "transaction_date")
-        raw_amount = _field(item, "amount_vnd")
-        transaction_type = _field(item, "transaction_type")
-        if raw_date is None or raw_amount is None or transaction_type not in {"income", "expense"}:
-            continue
-        parsed_date = pd.to_datetime(raw_date, errors="coerce")
-        amount = pd.to_numeric(raw_amount, errors="coerce")
-        if pd.isna(parsed_date) or pd.isna(amount):
-            continue
-        rows.append(
-            {
-                "date": pd.Timestamp(parsed_date),
-                "type": transaction_type,
-                "amount": float(amount),
-                "category": _field(item, "category_name") or "Khác",
-            }
-        )
-    return pd.DataFrame.from_records(rows, columns=["date", "type", "amount", "category"])
 
 
 def _transaction_date_key(item: Any) -> date:
@@ -165,19 +135,15 @@ def render_dashboard() -> None:
     )
 
     records = _as_records(result.get("transactions"))
-    frame = _transaction_frame(records)
+    daily_rows = FinanceService.dashboard_daily_totals(records)
     chart_left, chart_right = st.columns([1.35, 1])
     with chart_left:
         with section_container():
             st.subheader("Thu nhập và chi tiêu")
-            if frame.empty:
+            if not daily_rows:
                 render_empty_state("Chưa có dữ liệu giao dịch hợp lệ để vẽ biểu đồ trong kỳ này.")
             else:
-                daily = (
-                    frame.groupby(["date", "type"], as_index=False)
-                    .agg(amount=("amount", "sum"))
-                    .sort_values(by="date")
-                )
+                daily = pd.DataFrame(daily_rows)
                 daily["Loại"] = daily["type"].map(
                     {"income": "Thu nhập", "expense": "Chi tiêu"}
                 )

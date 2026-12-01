@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from frontend.api_client import request
+from services.logic.analytics.finance_service import FinanceService
 from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
@@ -535,21 +536,14 @@ def render_transactions() -> None:
         unsafe_allow_html=True,
     )
 
-    income_total = sum(
-        item["amount_vnd"] or 0
-        for item in filtered
-        if item["transaction_type"] == "income"
-    )
-    expense_total = sum(
-        item["amount_vnd"] or 0
-        for item in filtered
-        if item["transaction_type"] == "expense"
-    )
+    totals = FinanceService.summarize_transaction_rows(filtered)
+    income_total = totals["total_income"]
+    expense_total = totals["total_expense"]
     metrics = st.columns(4)
     metric_values = [
         ("↗", "Tổng thu", format_vnd(income_total), "income"),
         ("↘", "Tổng chi", format_vnd(expense_total), "expense"),
-        ("±", "Chênh lệch", format_vnd(income_total - expense_total), "balance"),
+        ("±", "Chênh lệch", format_vnd(totals["net_balance"]), "balance"),
         ("#", "Số giao dịch", f"{len(filtered):,}", "count"),
     ]
     for column, (icon, label, value, tone) in zip(metrics, metric_values):

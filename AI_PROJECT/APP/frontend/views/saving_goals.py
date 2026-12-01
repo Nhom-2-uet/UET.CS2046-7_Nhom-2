@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from frontend.api_client import request
+from services.logic.analytics.saving_service import SavingService
 from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
@@ -101,8 +102,9 @@ def _render_goal_card(goal: Any) -> None:
     status_label = GOAL_STATUS_LABELS.get(status, "Chưa xác định")
     target = max(0, _amount(_field(goal, "target_amount_vnd")))
     progress = _amount(_field(goal, "progress_vnd"))
-    remaining = max(target - progress, 0)
-    ratio = max(0.0, min(progress / target, 1.0)) if target else 0.0
+    progress_metrics = SavingService.goal_progress_metrics(target, progress)
+    remaining = progress_metrics["remaining_vnd"]
+    ratio = progress_metrics["progress_ratio"]
     deadline = _safe_format_date(_field(goal, "deadline"))
     status_class = status if status in GOAL_STATUS_LABELS else "unknown"
 
@@ -124,25 +126,51 @@ def _render_goal_card(goal: Any) -> None:
             unsafe_allow_html=True,
         )
         if status == "finished":
-            st.caption("Ngày hoàn thành chưa được API Saving Goals cung cấp.")
+            st.caption("Mục tiêu đã được đánh dấu hoàn thành.")
         elif status == "active":
-            eligible = progress >= target and target > 0
-            st.button(
+            eligible = progress_metrics["can_complete"]
+            if st.button(
                 "Đánh dấu hoàn thành",
-                key=f"goal_complete_unavailable_{_field(goal, 'goal_id')}",
-                disabled=True,
-                help="Backend hiện chưa có API hoàn thành mục tiêu; trạng thái không được thay đổi.",
+                key=f"goal_complete_{_field(goal, 'goal_id')}",
+                disabled=not eligible,
+                help="Chỉ bật khi tiến độ thực tế đạt số tiền mục tiêu.",
                 use_container_width=True,
-            )
-            note = (
-                "Đã tích lũy đủ, nhưng backend chưa hỗ trợ lưu trạng thái hoàn thành."
-                if eligible
-                else "Chỉ đủ điều kiện khi tiến độ thực tế đạt mục tiêu; backend hiện chưa có API hoàn thành."
-            )
-            st.markdown(
-                f'<div class="goal-completion-note">{escape(note)}</div>',
-                unsafe_allow_html=True,
-            )
+            ):
+                try:
+                    request("goal.complete", {"goal_id": _field(goal, "goal_id")})
+                    st.success("Đã hoàn thành mục tiêu.")
+                    st.rerun()
+                except Exception as error:
+                    st.error(f"Không thể hoàn thành mục tiêu: {error}")
+
+        goal_id = _field(goal, "goal_id")
+        history_key = f"goal_history_open_{goal_id}"
+        if st.button(
+            "Ẩn lịch sử đóng góp" if st.session_state.get(history_key) else "Xem lịch sử đóng góp",
+            key=f"goal_history_toggle_{goal_id}",
+            use_container_width=True,
+        ):
+            st.session_state[history_key] = not st.session_state.get(history_key, False)
+            st.rerun()
+        if st.session_state.get(history_key):
+            try:
+                history = request("goal.history", {"goal_id": goal_id})
+                if history:
+                    st.dataframe([
+                        {
+                            "Ngày": format_date(item.progress_date),
+                            "Hạn mức chi": format_vnd(item.planned_spending_limit_vnd),
+                            "Chi thực tế": format_vnd(item.actual_spending_vnd),
+                            "Tiết kiệm theo kế hoạch": format_vnd(item.planned_saving_vnd),
+                            "Thay đổi tiến độ": format_vnd(item.progress_change_vnd),
+                            "Tiến độ sau ngày": format_vnd(item.progress_after_vnd),
+                        }
+                        for item in history
+                    ], hide_index=True, use_container_width=True)
+                else:
+                    st.caption("Chưa có lịch sử đóng góp cho mục tiêu này.")
+            except Exception as error:
+                st.error(f"Không tải được lịch sử đóng góp: {error}")
 
 
 def _render_create_form(active_goals: list[Any]) -> None:
@@ -259,11 +287,11 @@ def render_saving_goals() -> None:
         "goals": list(goals),
         "errors": {},
     }
-    valid_goals = [goal for goal in goals if _field(goal, "goal_id") is not None]
-    active_goals = [goal for goal in valid_goals if _field(goal, "status") == "active"]
-    finished_goals = [goal for goal in valid_goals if _field(goal, "status") == "finished"]
-    total_saved = sum(_amount(_field(goal, "progress_vnd")) for goal in valid_goals)
-    total_target = sum(max(0, _amount(_field(goal, "target_amount_vnd"))) for goal in valid_goals)
+    goal_summary = SavingService.summarize_goals(goals)
+    valid_goals = goal_summary["valid_goals"]
+    active_goals = goal_summary["active_goals"]
+    total_saved = goal_summary["total_saved_vnd"]
+    total_target = goal_summary["total_target_vnd"]
 
     header_text, action = st.columns([4, 1], vertical_alignment="center")
     with header_text:
@@ -284,9 +312,9 @@ def render_saving_goals() -> None:
     with summary[1]:
         _render_summary_card("◎", "Tổng mục tiêu", format_vnd(total_target), "Theo các kế hoạch hiện có")
     with summary[2]:
-        _render_summary_card("◷", "Đang thực hiện", str(len(active_goals)), "Mục tiêu đang mở")
+        _render_summary_card("◷", "Đang thực hiện", str(goal_summary["active_count"]), "Mục tiêu đang mở")
     with summary[3]:
-        _render_summary_card("✓", "Đã hoàn thành", str(len(finished_goals)), "Mục tiêu đạt trạng thái hoàn thành")
+        _render_summary_card("✓", "Đã hoàn thành", str(goal_summary["finished_count"]), "Mục tiêu đạt trạng thái hoàn thành")
 
     if create_open and valid_goals:
         _render_create_form(active_goals)
@@ -324,6 +352,4 @@ def render_saving_goals() -> None:
                 with column:
                     _render_goal_card(goal)
 
-    if valid_goals:
-        st.info("Lịch sử đóng góp chi tiết chưa được cung cấp bởi API Saving Goals hiện tại.")
     _render_goal_management(valid_goals)

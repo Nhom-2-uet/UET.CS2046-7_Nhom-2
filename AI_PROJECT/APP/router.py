@@ -14,7 +14,7 @@ def dispatch(command: str, payload: dict[str, Any] | None = None) -> Any:
     """
     data = payload or {}
 
-    if command.startswith(("transaction.", "budget.", "expense.", "goal.", "finance.")):
+    if command.startswith(("transaction.", "budget.", "expense.", "goal.", "finance.", "profile.")):
         user_id = data.get("user_id")
         if user_id is None:
             raise ValueError("Vui lòng đăng nhập để thực hiện thao tác này.")
