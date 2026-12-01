@@ -69,12 +69,13 @@ def _load_snapshot(user_id: int, month: date, *, force: bool = False) -> dict[st
         isinstance(cache, dict)
         and cache.get("user_id") == user_id
         and cache.get("month") == month
+        and "category_budgets" in cache
         and time.monotonic() - cache.get("loaded_at", 0) < _CACHE_TTL_SECONDS
     )
     if cache_matches and not force:
         snapshot = dict(cache)
         snapshot["errors"] = dict(cache.get("errors", {}))
-        for field in ("transactions", "settings", "goals"):
+        for field in ("transactions", "settings", "goals", "category_budgets"):
             if field in run_sources:
                 snapshot[field] = run_sources[field]
                 snapshot["errors"].pop(field, None)
@@ -92,12 +93,14 @@ def _load_snapshot(user_id: int, month: date, *, force: bool = False) -> dict[st
         "transactions": [],
         "settings": None,
         "goals": [],
+        "category_budgets": [],
         "errors": {},
     }
     sources = (
         ("transactions", "transaction.list", {"start_date": start_date, "end_date": end_date}),
         ("settings", "budget.get", None),
         ("goals", "goal.list", None),
+        ("category_budgets", "budget.category.list", {"budget_month": month}),
     )
     for field, command, payload in sources:
         if field in run_sources:
@@ -112,9 +115,9 @@ def _load_snapshot(user_id: int, month: date, *, force: bool = False) -> dict[st
                 if not isinstance(result, list):
                     raise TypeError("API transaction.list không trả về danh sách.")
                 snapshot[field] = result
-            elif field == "goals":
+            elif field in {"goals", "category_budgets"}:
                 if not isinstance(result, (list, tuple)):
-                    raise TypeError("API goal.list không trả về danh sách.")
+                    raise TypeError(f"API {command} không trả về danh sách.")
                 snapshot[field] = list(result)
             else:
                 snapshot[field] = result
@@ -125,10 +128,13 @@ def _load_snapshot(user_id: int, month: date, *, force: bool = False) -> dict[st
     return snapshot
 
 
-def _make_alerts(snapshot: dict[str, Any], month: date, user_id: int) -> list[dict[str, str]]:
-    draft_key = f"category_budget_drafts:{user_id or 'anonymous'}:{month:%Y-%m}"
-    draft_limits = st.session_state.get(draft_key, {})
-    return NotificationService.build_current_alerts(snapshot, month, draft_limits)
+def _make_alerts(snapshot: dict[str, Any], month: date) -> list[dict[str, str]]:
+    category_limits = {
+        row.get("name"): row.get("limit_vnd")
+        for row in snapshot.get("category_budgets", [])
+        if isinstance(row, dict) and row.get("name")
+    }
+    return NotificationService.build_current_alerts(snapshot, month, category_limits)
 
 
 def _open_account_page() -> None:
@@ -198,7 +204,7 @@ def render_notification_center() -> None:
 
         with st.spinner("Đang kiểm tra dữ liệu..."):
             snapshot = _load_snapshot(user_id, month)
-        alerts = _make_alerts(snapshot, month, user_id)
+        alerts = _make_alerts(snapshot, month)
         if alerts:
             for index, alert in enumerate(alerts):
                 st.markdown(

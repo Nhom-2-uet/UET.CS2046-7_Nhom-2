@@ -151,9 +151,9 @@ class BudgetService:
                 "band": "EXCEEDED" if usage >= 1 else "WARNING" if usage >= 0.9 else "NEAR" if usage >= 0.7 else "SAFE",
                 "progress": min(max(usage, 0), 1),
                 "notice": (
-                    f"{category}: đã vượt hạn mức nháp {_format_vnd(spent - limit)}."
+                    f"{category}: đã vượt hạn mức {_format_vnd(spent - limit)}."
                     if usage >= 1 else
-                    f"{category}: đã dùng {usage:.0%} hạn mức nháp."
+                    f"{category}: đã dùng {usage:.0%} hạn mức."
                     if usage >= 0.8 else None
                 ),
             }

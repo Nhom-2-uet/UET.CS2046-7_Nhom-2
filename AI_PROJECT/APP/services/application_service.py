@@ -16,6 +16,7 @@ from services.ai_service import (
 )
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.repositories import budget_repository as budgets
+from services.logic.repositories import category_budget_repository as category_budgets
 from services.logic.repositories import required_expense_repository as expenses
 from services.logic.repositories import saving_goal_repository as goals
 from services.logic.repositories.transaction_repository import get_categories
@@ -266,7 +267,9 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     user_commands = {
         "transaction.categories", "transaction.list", "transaction.create",
         "transaction.create_many", "transaction.update", "transaction.delete",
-        "budget.get", "budget.save", "expense.list", "expense.create",
+        "budget.get", "budget.save", "budget.category.list",
+        "budget.category.save", "budget.category.delete",
+        "expense.list", "expense.create",
         "expense.update", "expense.delete", "goal.list", "goal.create",
         "goal.update", "goal.cancel", "goal.complete", "goal.history",
         "finance.ask", "finance.summary", "finance.budget_insight",
@@ -302,6 +305,21 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             data.get("payday"),
             int(data.get("weekday_daily_limit_vnd", 0)),
             int(data.get("weekend_daily_limit_vnd", 0)),
+        )
+    if command == "budget.category.list":
+        return category_budgets.get_category_budgets(
+            user_id, data["budget_month"]
+        )
+    if command == "budget.category.save":
+        return category_budgets.save_category_budget(
+            user_id,
+            int(data["category_id"]),
+            data["budget_month"],
+            int(data["limit_vnd"]),
+        )
+    if command == "budget.category.delete":
+        return category_budgets.delete_category_budget(
+            user_id, int(data["category_id"]), data["budget_month"]
         )
     if command == "expense.list":
         return expenses.get_required_expenses(user_id, data.get("status"))

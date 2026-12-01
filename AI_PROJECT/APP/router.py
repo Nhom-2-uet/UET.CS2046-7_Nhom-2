@@ -23,7 +23,7 @@ def dispatch(command: str, payload: dict[str, Any] | None = None) -> Any:
     if command in {"transaction.list"}:
         data["start_date"] = _optional_date(data.get("start_date"))
         data["end_date"] = _optional_date(data.get("end_date"))
-    for key in ("transaction_date", "due_date", "deadline"):
+    for key in ("transaction_date", "due_date", "deadline", "budget_month"):
         if key in data:
             data[key] = _optional_date(data[key])
 
