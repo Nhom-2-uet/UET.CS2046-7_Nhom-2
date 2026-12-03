@@ -283,14 +283,22 @@ def set_saving_goal_status(
         return _row_to_goal(row) if row is not None else None
 
 
-def complete_saving_goal(user_id: int, goal_id: int) -> SavingGoal | None:
-    """Complete an active goal only when its persisted progress reached target."""
+def complete_saving_goal(
+    user_id: int,
+    goal_id: int,
+    bank_balance_vnd: int,
+    today: date | None = None,
+) -> SavingGoal | None:
+    """Complete an expired active goal when bank balance exceeds its target."""
     _check_positive(user_id, "user_id")
     _check_positive(goal_id, "goal_id")
+    if not isinstance(bank_balance_vnd, int) or isinstance(bank_balance_vnd, bool):
+        raise ValueError("bank_balance_vnd phải là số nguyên.")
+    current_date = today or date.today()
     with _open_cursor() as cursor:
         cursor.execute(
             """
-            SELECT status, target_amount_vnd, progress_vnd
+            SELECT status, target_amount_vnd, deadline
             FROM saving_goals
             WHERE goal_id = %s AND user_id = %s
             FOR UPDATE
@@ -302,8 +310,10 @@ def complete_saving_goal(user_id: int, goal_id: int) -> SavingGoal | None:
             return None
         if current["status"] != "active":
             raise ValueError("Chỉ có thể hoàn thành mục tiêu đang thực hiện.")
-        if current["progress_vnd"] < current["target_amount_vnd"]:
-            raise ValueError("Tiến độ thực tế chưa đạt số tiền mục tiêu.")
+        if current["deadline"] > current_date:
+            raise ValueError("Chỉ có thể hoàn thành mục tiêu khi đã đến hạn.")
+        if bank_balance_vnd <= current["target_amount_vnd"]:
+            raise ValueError("Số dư ngân hàng chưa lớn hơn số tiền mục tiêu.")
         cursor.execute(
             "UPDATE saving_goals SET status = 'finished' WHERE goal_id = %s AND user_id = %s",
             (goal_id, user_id),
