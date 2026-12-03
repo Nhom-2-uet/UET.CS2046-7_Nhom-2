@@ -1,18 +1,23 @@
 """Use case layer used by the command router."""
 
 import re
+import unicodedata
 from calendar import monthrange
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from APP.services import user_service
+from APP.schemas.budget_schema import BudgetAdjustmentOperation
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.analytics.insight_service import InsightService
 from services.ai_service import (
     answer_finance_question,
     explain_finance_result,
     extract_with_openai,
+    generate_budget_commentary,
+    parse_budget_adjustment,
+    propose_category_budget,
 )
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.repositories import budget_repository as budgets
@@ -75,6 +80,54 @@ def _parse_amount_from_question(question: str) -> int | None:
     }.get(unit, 1)
     value = int(amount * multiplier)
     return value if value > 0 else None
+
+
+def _normalize_command_text(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    without_marks = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", " ", without_marks).strip()
+
+
+def _parse_direct_budget_adjustment(
+    instruction: str,
+    category_names: list[str],
+) -> BudgetAdjustmentOperation | None:
+    """Deterministically parse a single explicit category and money amount."""
+    normalized = _normalize_command_text(instruction)
+    amount = _parse_amount_from_question(instruction)
+    if amount is None:
+        return None
+
+    if any(phrase in normalized for phrase in ("tang them", "cong them")):
+        action = "increase"
+    elif any(phrase in normalized for phrase in ("giam them", "giam bot", "bot di")):
+        action = "decrease"
+    elif any(verb in normalized.split() for verb in ("dat", "chinh", "doi", "sua")) and any(
+        marker in normalized.split() for marker in ("thanh", "la", "bang", "muc")
+    ):
+        action = "set"
+    else:
+        return None
+
+    normalized_categories = {
+        _normalize_command_text(name): name for name in category_names
+    }
+    matches = [
+        name for normalized_name, name in normalized_categories.items()
+        if normalized_name and normalized_name in normalized
+    ]
+    if not matches:
+        # Common English spellings for the Vietnamese coffee category.
+        coffee_category = normalized_categories.get("ca phe")
+        if coffee_category and re.search(r"\b(coffee|cafe)\b", normalized):
+            matches = [coffee_category]
+    if len(set(matches)) != 1:
+        return None
+    return BudgetAdjustmentOperation(
+        operation=action,
+        category=matches[0],
+        amount_vnd=amount,
+    )
 
 
 def _build_finance_answer(question: str, user_id: int) -> dict[str, Any]:
@@ -269,6 +322,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         "transaction.create_many", "transaction.update", "transaction.delete",
         "budget.get", "budget.save", "budget.category.list",
         "budget.category.save", "budget.category.delete",
+        "budget.plan.generate", "budget.plan.adjust", "budget.plan.save",
         "expense.list", "expense.create",
         "expense.update", "expense.delete", "goal.list", "goal.create",
         "goal.update", "goal.cancel", "goal.complete", "goal.history",
@@ -373,7 +427,176 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         records = list_transactions(user_id, start, date.fromordinal(end.toordinal() - 1))
         settings = budgets.get_budget_settings(user_id)
         configured_budget = int(settings.monthly_budget_vnd) if settings else 0
-        return InsightService.analyze_monthly_budget(
+        result = InsightService.analyze_monthly_budget(
             records, configured_budget, month, year
+        )
+        period_end = date(year + (month == 12), month % 12 + 1, 1)
+        period_start = date(year, month, 1)
+        unpaid = expenses.get_required_expenses(user_id, status="unpaid")
+        due_in_period = [
+            item for item in unpaid
+            if period_start <= item.due_date < period_end
+        ]
+        result["upcoming_required_expenses"] = [
+            {"name": item.name, "amount_vnd": item.amount_vnd,
+             "due_date": item.due_date.isoformat()}
+            for item in due_in_period
+        ]
+        result["upcoming_required_total_vnd"] = sum(
+            item.amount_vnd for item in due_in_period
+        )
+        try:
+            result["ai_commentary"] = generate_budget_commentary(result)
+            result["ai_commentary_available"] = True
+        except Exception:
+            # Keep deterministic insights available when AI is not configured or unreachable.
+            result["ai_commentary"] = None
+            result["ai_commentary_available"] = False
+        return result
+
+    if command == "budget.plan.generate":
+        income = int(data["monthly_net_income_vnd"])
+        if income < 2:
+            raise ValueError("Thu nhập tháng phải lớn hơn 1 VND.")
+        categories = get_categories("expense")
+        category_names = [item["name"] for item in categories]
+        proposal = propose_category_budget(
+            income,
+            str(data.get("lifestyle_description", "")),
+            data.get("fixed_monthly_expenses", []),
+            category_names,
+        )
+        allowed = set(category_names)
+        weights: dict[str, int] = {}
+        rationales: dict[str, str] = {}
+        for item in proposal.allocations:
+            if item.category not in allowed or item.category in weights:
+                raise ValueError("AI trả về danh mục không hợp lệ hoặc bị lặp.")
+            weights[item.category] = item.priority_weight
+            rationales[item.category] = item.rationale
+
+        # Preserve complete category coverage even if the model omits a row.
+        for category in category_names:
+            weights.setdefault(category, 1)
+            rationales.setdefault(category, "Mức phân bổ cơ bản để giữ hạn mức cho danh mục này.")
+
+        spending_cap = income * 80 // 100
+        total_weight = sum(weights.values())
+        allocations = [
+            {
+                "category": category,
+                "amount_vnd": spending_cap * weights[category] // total_weight,
+                "rationale": rationales[category],
+            }
+            for category in category_names
+        ]
+        allocated = sum(item["amount_vnd"] for item in allocations)
+        # Distribute integer-rounding remainder to the highest-priority category.
+        if allocations:
+            priority_category = max(category_names, key=lambda name: weights[name])
+            next(item for item in allocations if item["category"] == priority_category)["amount_vnd"] += spending_cap - allocated
+        allocated = sum(item["amount_vnd"] for item in allocations)
+        return {
+            "monthly_net_income_vnd": income,
+            "spending_cap_vnd": spending_cap,
+            "allocated_vnd": allocated,
+            "planned_saving_vnd": income - allocated,
+            "allocations": allocations,
+            "explanation": proposal.explanation,
+        }
+    if command == "budget.plan.adjust":
+        income = int(data["monthly_net_income_vnd"])
+        if income <= 0:
+            raise ValueError("Thu nhập tháng phải lớn hơn 0.")
+        categories = get_categories("expense")
+        category_names = [item["name"] for item in categories]
+        allowed = set(category_names)
+        current_rows = data.get("allocations", [])
+        current: dict[str, dict[str, Any]] = {}
+        for item in current_rows:
+            name = item.get("category")
+            amount = item.get("amount_vnd")
+            if name not in allowed or name in current:
+                raise ValueError("Bản hạn mức hiện tại có danh mục không hợp lệ hoặc bị lặp.")
+            if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+                raise ValueError("Hạn mức hiện tại không hợp lệ.")
+            current[name] = {
+                "category": name,
+                "amount_vnd": amount,
+                "rationale": str(item.get("rationale", "")),
+            }
+        current_rows = [current[name] for name in category_names if name in current]
+        instruction = str(data.get("instruction", ""))
+        direct_operation = _parse_direct_budget_adjustment(instruction, category_names)
+        if direct_operation:
+            # Explicit commands such as “chỉnh hạn mức cà phê thành 800k” are
+            # deterministic: do not let the language model reinterpret them.
+            operations = [direct_operation]
+        else:
+            parsed = parse_budget_adjustment(instruction, current_rows, category_names)
+            if parsed.clarification:
+                return {"clarification": parsed.clarification}
+            operations = parsed.operations
+        if not operations:
+            return {"clarification": "Mình chưa xác định được danh mục, thao tác hoặc số tiền. Bạn hãy viết rõ hơn."}
+
+        explicit_amount = (
+            _parse_amount_from_question(instruction)
+            if len(operations) == 1 else None
+        )
+        for operation in operations:
+            if operation.category not in allowed:
+                raise ValueError(
+                    f"Không tìm thấy danh mục '{operation.category}'. Hãy dùng tên danh mục đang hiển thị."
+                )
+            if operation.category not in current:
+                current[operation.category] = {
+                    "category": operation.category,
+                    "amount_vnd": 0,
+                    "rationale": "",
+                }
+            row = current[operation.category]
+            if operation.operation == "set":
+                row["amount_vnd"] = explicit_amount or operation.amount_vnd
+            elif operation.operation == "increase":
+                row["amount_vnd"] += explicit_amount or operation.amount_vnd
+            else:
+                new_amount = row["amount_vnd"] - (explicit_amount or operation.amount_vnd)
+                if new_amount < 0:
+                    raise ValueError(
+                        f"Không thể giảm {operation.amount_vnd:,} đ vì hạn mức "
+                        f"{operation.category} hiện chỉ là {row['amount_vnd']:,} đ."
+                    )
+                row["amount_vnd"] = new_amount
+            row["rationale"] = "Đã điều chỉnh theo yêu cầu của bạn."
+
+        allocations = [current[name] for name in category_names if name in current]
+        spending_cap = income * 80 // 100
+        allocated = sum(item["amount_vnd"] for item in allocations)
+        if allocated > spending_cap:
+            raise ValueError(
+                f"Tổng hạn mức sau điều chỉnh là {allocated:,} đ, vượt trần "
+                f"80% là {spending_cap:,} đ. Hãy giảm mục khác hoặc chọn mức thấp hơn."
+            )
+        return {
+            "monthly_net_income_vnd": income,
+            "spending_cap_vnd": spending_cap,
+            "allocated_vnd": allocated,
+            "planned_saving_vnd": income - allocated,
+            "allocations": allocations,
+            "adjustment_summary": f"Đã áp dụng {len(operations)} điều chỉnh vào bản xem trước.",
+        }
+    if command == "budget.plan.save":
+        recurring = data.get("income_is_recurring", False)
+        if not isinstance(recurring, bool):
+            raise ValueError("income_is_recurring phải là boolean.")
+        return category_budgets.save_ai_budget_plan(
+            user_id,
+            data["budget_month"],
+            int(data["monthly_net_income_vnd"]),
+            data.get("lifestyle_description", ""),
+            recurring,
+            data.get("payday"),
+            data.get("allocations", []),
         )
     raise ValueError(f"Lệnh không được hỗ trợ: {command}")

@@ -106,9 +106,32 @@ class InsightService:
                 "level": "info",
                 "text": f"Danh mục chi nhiều nhất là {name}: {amount:,} VND.",
             })
+        days_in_month = monthrange(year, month)[1]
+        is_current_month = (year, month) == (current_date.year, current_date.month)
+        days_remaining = max(0, days_in_month - current_date.day) if is_current_month else 0
+        category_breakdown = [
+            {
+                "category": name,
+                "spent_vnd": amount,
+                "share_of_expenses_percent": round(amount / spent * 100, 1) if spent else 0,
+            }
+            for name, amount in sorted(category_totals.items(), key=lambda entry: entry[1], reverse=True)
+        ]
+        forecast = None
+        if monthly_budget_vnd > 0 and is_current_month:
+            forecast = InsightService.forecast_monthly_spending(
+                spent, monthly_budget_vnd, today=current_date
+            )
         return {
             "spent_vnd": spent,
             "budget_vnd": monthly_budget_vnd or None,
+            "used_percent": round(spent / monthly_budget_vnd * 100, 1) if monthly_budget_vnd else None,
+            "remaining_vnd": monthly_budget_vnd - spent if monthly_budget_vnd else None,
+            "days_remaining": days_remaining,
+            "days_in_period": days_in_month,
+            "period": f"{year:04d}-{month:02d}",
+            "category_breakdown": category_breakdown,
+            "forecast": forecast,
             "insights": insights,
         }
 

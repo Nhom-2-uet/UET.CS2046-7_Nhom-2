@@ -40,5 +40,4 @@ class Transaction(BaseModel):
 
 
 class TransactionList(BaseModel):
-
     transactions: list[Transaction]

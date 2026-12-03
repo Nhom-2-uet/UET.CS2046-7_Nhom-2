@@ -17,6 +17,9 @@ def _row_to_budget_settings(row: dict[str, Any]) -> BudgetSettings:
         payday=row["payday"],
         reserve_rate=row["reserve_rate"],
         updated_at=row["updated_at"],
+        monthly_net_income_vnd=row.get("monthly_net_income_vnd"),
+        lifestyle_description=row.get("lifestyle_description"),
+        income_is_recurring=bool(row.get("income_is_recurring", False)),
     )
 
 
@@ -47,6 +50,9 @@ def get_budget_settings(user_id: int) -> BudgetSettings | None:
                 weekend_daily_limit_vnd,
                 payday,
                 reserve_rate,
+                monthly_net_income_vnd,
+                lifestyle_description,
+                income_is_recurring,
                 updated_at
             FROM budget_settings
             WHERE user_id = %s
@@ -135,6 +141,9 @@ def save_budget_settings(
                 weekend_daily_limit_vnd,
                 payday,
                 reserve_rate,
+                monthly_net_income_vnd,
+                lifestyle_description,
+                income_is_recurring,
                 updated_at
             FROM budget_settings
             WHERE user_id = %s

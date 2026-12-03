@@ -114,6 +114,124 @@ def save_category_budget(
         return row
 
 
+def save_ai_budget_plan(
+    user_id: int,
+    budget_month: date,
+    monthly_net_income_vnd: int,
+    lifestyle_description: str,
+    income_is_recurring: bool,
+    payday: int | None,
+    allocations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically save the confirmed monthly budget profile and category limits."""
+    _check_positive(user_id, "user_id")
+    _check_month(budget_month)
+    _check_positive(monthly_net_income_vnd, "monthly_net_income_vnd")
+    if not isinstance(lifestyle_description, str) or len(lifestyle_description) > 1000:
+        raise ValueError("Mô tả lối sống không hợp lệ hoặc vượt quá 1.000 ký tự.")
+    if not isinstance(income_is_recurring, bool):
+        raise ValueError("income_is_recurring phải là boolean.")
+    if payday is not None and (
+        not isinstance(payday, int) or isinstance(payday, bool) or not 1 <= payday <= 31
+    ):
+        raise ValueError("Ngày nhận lương phải nằm trong khoảng 1 đến 31.")
+    spending_cap = monthly_net_income_vnd * 80 // 100
+    if spending_cap <= 0:
+        raise ValueError("Thu nhập quá nhỏ để tạo hạn mức ngân sách.")
+
+    seen: set[str] = set()
+    clean_allocations: list[tuple[str, int]] = []
+    for item in allocations:
+        category = item.get("category")
+        amount = item.get("amount_vnd")
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError("Mỗi hạn mức cần có danh mục hợp lệ.")
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+            raise ValueError("Hạn mức phải là số nguyên không âm.")
+        category = category.strip()
+        if category in seen:
+            raise ValueError(f"Danh mục {category} bị lặp trong kế hoạch.")
+        seen.add(category)
+        if amount > 0:
+            clean_allocations.append((category, amount))
+    total_allocated = sum(amount for _, amount in clean_allocations)
+    if not clean_allocations:
+        raise ValueError("Cần ít nhất một hạn mức dương để lưu kế hoạch.")
+    if total_allocated > spending_cap:
+        raise ValueError(
+            f"Tổng hạn mức {total_allocated:,} đ vượt trần 80% thu nhập "
+            f"({spending_cap:,} đ)."
+        )
+
+    with open_cursor() as cursor:
+        cursor.execute("SELECT user_id FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
+        if cursor.fetchone() is None:
+            raise ValueError("Không tìm thấy người dùng.")
+        cursor.execute(
+            """
+            SELECT budget_month, SUM(limit_vnd) AS allocated_vnd
+            FROM category_budgets
+            WHERE user_id = %s AND budget_month <> %s
+            GROUP BY budget_month
+            HAVING SUM(limit_vnd) > %s
+            LIMIT 1
+            """,
+            (user_id, budget_month, spending_cap),
+        )
+        conflicting_month = cursor.fetchone()
+        if conflicting_month is not None:
+            raise ValueError(
+                "Trần ngân sách mới thấp hơn hạn mức đã lưu cho tháng "
+                f"{conflicting_month['budget_month']:%m/%Y}. Hãy điều chỉnh tháng đó trước."
+            )
+
+        cursor.execute(
+            "SELECT category_id, name FROM categories "
+            "WHERE type = 'expense' AND is_active = TRUE"
+        )
+        category_ids = {row["name"]: row["category_id"] for row in cursor.fetchall()}
+        unknown = [name for name, _ in clean_allocations if name not in category_ids]
+        if unknown:
+            raise ValueError("Danh mục không hợp lệ: " + ", ".join(unknown))
+
+        cursor.execute(
+            """
+            INSERT INTO budget_settings (
+                user_id, monthly_budget_vnd, weekday_daily_limit_vnd,
+                weekend_daily_limit_vnd, payday, monthly_net_income_vnd,
+                lifestyle_description, income_is_recurring
+            ) VALUES (%s, %s, 0, 0, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                monthly_budget_vnd = VALUES(monthly_budget_vnd),
+                payday = VALUES(payday),
+                monthly_net_income_vnd = VALUES(monthly_net_income_vnd),
+                lifestyle_description = VALUES(lifestyle_description),
+                income_is_recurring = VALUES(income_is_recurring)
+            """,
+            (user_id, spending_cap, payday, monthly_net_income_vnd,
+             lifestyle_description.strip(), income_is_recurring),
+        )
+        cursor.execute(
+            "DELETE FROM category_budgets WHERE user_id = %s AND budget_month = %s",
+            (user_id, budget_month),
+        )
+        for category, amount in clean_allocations:
+            cursor.execute(
+                """
+                INSERT INTO category_budgets (user_id, category_id, budget_month, limit_vnd)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (user_id, category_ids[category], budget_month, amount),
+            )
+    return {
+        "monthly_net_income_vnd": monthly_net_income_vnd,
+        "monthly_budget_vnd": spending_cap,
+        "allocated_vnd": total_allocated,
+        "planned_saving_vnd": monthly_net_income_vnd - total_allocated,
+        "budget_month": budget_month,
+    }
+
+
 def delete_category_budget(user_id: int, category_id: int, budget_month: date) -> bool:
     _check_positive(user_id, "user_id")
     _check_positive(category_id, "category_id")

@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from frontend.api_client import request
+from frontend.user_state import get_user_id
 from frontend.components.design_system import (
     render_empty_state,
     render_error_state,
@@ -60,19 +61,312 @@ def _load_categories(transaction_type: str) -> list[str]:
     return [row["name"] if isinstance(row, dict) else str(row) for row in rows]
 
 
+def _looks_like_budget_adjustment(text: str) -> bool:
+    normalized = (text or "").casefold()
+    action_phrases = (
+        "đặt hạn mức", "chỉnh hạn mức", "chỉnh lại hạn mức", "đổi hạn mức",
+        "chỉnh ngân sách", "chỉnh lại ngân sách", "sửa ngân sách",
+        "tăng hạn mức", "giảm hạn mức", "tăng thêm", "giảm thêm",
+    )
+    return any(phrase in normalized for phrase in action_phrases)
+
+
+def _render_ai_budget_planner() -> None:
+    """Collect a monthly income profile, generate an editable AI plan, and save on confirmation."""
+    user_id = get_user_id()
+    widget_scope = str(user_id or "anonymous")
+    if st.session_state.get("ai_budget_plan_version") != 2:
+        st.session_state.pop("ai_budget_plan", None)
+        st.session_state.pop("ai_budget_plan_profile", None)
+        st.session_state["ai_budget_plan_version"] = 2
+    profile_key = f"ai_budget_saved_profile:{widget_scope}"
+    error_key = f"ai_budget_profile_load_error:{widget_scope}"
+    revision_key = f"ai_budget_plan_revision:{widget_scope}"
+    if st.session_state.get("ai_budget_plan_user_id") != user_id:
+        st.session_state.pop("ai_budget_plan", None)
+        st.session_state.pop("ai_budget_plan_profile", None)
+        st.session_state["ai_budget_plan_user_id"] = user_id
+    saved_message = st.session_state.pop(f"ai_budget_plan_saved_message:{widget_scope}", None)
+    if saved_message:
+        st.success(saved_message)
+    adjustment_message = st.session_state.pop(f"ai_budget_adjustment_message:{widget_scope}", None)
+    if adjustment_message:
+        st.success(adjustment_message)
+
+    if profile_key not in st.session_state:
+        try:
+            settings = request("budget.get")
+            st.session_state[profile_key] = {
+                "income": int(getattr(settings, "monthly_net_income_vnd", None) or 0),
+                "lifestyle": getattr(settings, "lifestyle_description", None) or "",
+                "payday": getattr(settings, "payday", None),
+                "recurring": bool(getattr(settings, "income_is_recurring", False)),
+            }
+        except Exception as error:
+            st.session_state[profile_key] = {
+                "income": 0, "lifestyle": "", "payday": None, "recurring": False,
+            }
+            st.session_state[error_key] = str(error)
+
+    saved_profile = st.session_state[profile_key]
+    existing_income = saved_profile["income"]
+    existing_lifestyle = saved_profile["lifestyle"]
+    if _looks_like_budget_adjustment(existing_lifestyle):
+        existing_lifestyle = ""
+    existing_payday = saved_profile["payday"]
+    recurring_default = saved_profile["recurring"]
+    if st.session_state.get(error_key):
+        st.caption("Không tải được hồ sơ ngân sách đã lưu; bạn vẫn có thể nhập thông tin để tạo kế hoạch.")
+    today = date.today().replace(day=1)
+    month_options = [
+        date(today.year + (today.month + offset - 1) // 12,
+             (today.month + offset - 1) % 12 + 1, 1)
+        for offset in range(-24, 13)
+    ]
+    selected_month = st.selectbox(
+        "Tháng áp dụng",
+        month_options,
+        index=24,
+        key=f"ai_budget_month:{widget_scope}",
+        format_func=lambda value: f"Tháng {value.month:02d}/{value.year}",
+    )
+
+    st.markdown('<div class="ai-section-title">Tạo kế hoạch ngân sách cá nhân</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="ai-section-caption">Nhập thu nhập và lối sống. AI sẽ đề xuất hạn mức theo danh mục; bạn kiểm tra và xác nhận trước khi lưu.</div>',
+        unsafe_allow_html=True,
+    )
+    with section_container():
+        lifestyle_revision_key = f"ai_plan_lifestyle_revision:{widget_scope}"
+        lifestyle_revision = int(st.session_state.get(lifestyle_revision_key, 0))
+        lifestyle_key = f"ai_plan_lifestyle:{widget_scope}:{lifestyle_revision}"
+        legacy_lifestyle_key = f"ai_plan_lifestyle:{widget_scope}"
+        if lifestyle_key not in st.session_state and legacy_lifestyle_key in st.session_state:
+            st.session_state[lifestyle_key] = st.session_state[legacy_lifestyle_key]
+        existing_plan = st.session_state.get("ai_budget_plan")
+        existing_plan_profile = st.session_state.get("ai_budget_plan_profile") or {}
+        with st.form(f"ai_budget_planner_form:{widget_scope}"):
+            income = st.number_input(
+                "Thu nhập thực nhận mỗi tháng (VND)",
+                min_value=0,
+                step=100_000,
+                value=existing_income,
+                key=f"ai_plan_monthly_income:{widget_scope}",
+            )
+            payday_options = [None, *range(1, 32)]
+            payday = st.selectbox(
+                "Ngày thường nhận lương",
+                payday_options,
+                index=payday_options.index(existing_payday)
+                if existing_payday in payday_options else 0,
+                format_func=lambda value: "Chưa thiết lập" if value is None else f"Ngày {value}",
+                key=f"ai_plan_payday:{widget_scope}",
+            )
+            recurring = st.checkbox(
+                "Thu nhập này lặp lại hàng tháng",
+                value=recurring_default,
+                key=f"ai_plan_income_recurring:{widget_scope}",
+            )
+            lifestyle = st.text_area(
+                "Mô tả lối sống và các khoản chi cố định",
+                value=existing_lifestyle,
+                max_chars=1000,
+                placeholder="Ví dụ: Phần lớn tiền dành cho đồ ăn; tiền trọ 1 triệu/tháng; thường đi cà phê cuối tuần.",
+                key=lifestyle_key,
+                height=100,
+            )
+            st.caption(
+                "Dùng ô này để mô tả thói quen. Sau khi có đề xuất, nhập lệnh như "
+                "Đặt hạn mức Cà phê thành 700.000 đồng vào ô chỉnh hạn mức bên dưới. "
+                "Nếu bản nháp đã có, câu lệnh đặt/tăng/giảm nhập tại đây cũng áp dụng vào bản nháp."
+            )
+            submitted = st.form_submit_button(
+                "Tạo đề xuất phân bổ", type="primary", use_container_width=True
+            )
+
+        if submitted:
+            if existing_plan and existing_plan_profile and _looks_like_budget_adjustment(lifestyle):
+                try:
+                    plan_revision = int(st.session_state.get(revision_key, 0))
+                    current_allocations = []
+                    for index, item in enumerate(existing_plan.get("allocations", [])):
+                        amount_key = f"ai_plan_limit:{widget_scope}:{plan_revision}:{index}:{item['category']}"
+                        current_allocations.append({
+                            "category": item["category"],
+                            "amount_vnd": int(st.session_state.get(amount_key, item["amount_vnd"])),
+                        })
+                    with st.spinner("AI đang áp dụng yêu cầu lên bản đề xuất hiện tại..."):
+                        adjusted_plan = request(
+                            "budget.plan.adjust",
+                            {
+                                "instruction": lifestyle.strip(),
+                                "monthly_net_income_vnd": int(existing_plan_profile["income"]),
+                                "allocations": current_allocations,
+                            },
+                        )
+                    if adjusted_plan.get("clarification"):
+                        st.info(adjusted_plan["clarification"])
+                    else:
+                        st.session_state["ai_budget_plan"] = adjusted_plan
+                        if _looks_like_budget_adjustment(existing_plan_profile.get("lifestyle", "")):
+                            saved_lifestyle = saved_profile.get("lifestyle", "")
+                            existing_plan_profile["lifestyle"] = (
+                                "" if _looks_like_budget_adjustment(saved_lifestyle)
+                                else saved_lifestyle
+                            )
+                        st.session_state["ai_budget_plan_profile"] = existing_plan_profile
+                        st.session_state[revision_key] = plan_revision + 1
+                        st.session_state[lifestyle_revision_key] = lifestyle_revision + 1
+                        st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = adjusted_plan["adjustment_summary"]
+                        st.rerun()
+                except Exception as error:
+                    st.error(f"Không áp dụng được yêu cầu: {error}")
+            else:
+                st.session_state["ai_budget_plan"] = None
+                st.session_state["ai_budget_plan_profile"] = None
+                if income <= 1:
+                    st.error("Nhập thu nhập tháng lớn hơn 1 VND để tạo đề xuất.")
+                else:
+                    try:
+                        with st.spinner("AI đang đề xuất hạn mức theo thông tin của bạn..."):
+                            st.session_state["ai_budget_plan"] = request(
+                                "budget.plan.generate",
+                                {
+                                    "monthly_net_income_vnd": int(income),
+                                    "lifestyle_description": lifestyle.strip(),
+                                    "fixed_monthly_expenses": [],
+                                },
+                            )
+                        st.session_state["ai_budget_plan_profile"] = {
+                            "income": int(income),
+                            "payday": payday,
+                            "recurring": recurring,
+                            "lifestyle": lifestyle.strip(),
+                        }
+                    except Exception as error:
+                        st.error(f"Không tạo được đề xuất ngân sách: {error}")
+
+        plan = st.session_state.get("ai_budget_plan")
+        profile = st.session_state.get("ai_budget_plan_profile") or {}
+        if plan and profile:
+            st.markdown("**Bản đề xuất — kiểm tra và chỉnh hạn mức trước khi lưu**")
+            st.caption(plan.get("explanation", ""))
+            cap_col, save_col = st.columns(2)
+            cap_col.metric("Trần chi tiêu (80%)", format_vnd(plan["spending_cap_vnd"]))
+            edited_allocations = []
+            revision = int(st.session_state.get(revision_key, 0))
+            for index, item in enumerate(plan.get("allocations", [])):
+                amount_col, why_col = st.columns([1, 1.5])
+                amount = amount_col.number_input(
+                    f"{item['category']} (VND)", min_value=0,
+                    value=int(item["amount_vnd"]), step=50_000,
+                    key=f"ai_plan_limit:{widget_scope}:{revision}:{index}:{item['category']}",
+                )
+                edited_allocations.append({
+                    "category": item["category"],
+                    "amount_vnd": int(amount),
+                })
+                if item.get("rationale"):
+                    why_col.caption(item["rationale"])
+
+            adjustment_key = f"ai_plan_adjustment:{widget_scope}:{revision}"
+            instruction = st.text_area(
+                "Yêu cầu chỉnh hạn mức bằng lời",
+                placeholder=(
+                    "Ví dụ: Đặt hạn mức Cà phê thành 700.000 đồng; "
+                    "tăng Ăn uống thêm 100.000 đồng."
+                ),
+                key=adjustment_key,
+                max_chars=500,
+                height=80,
+            )
+            if st.button(
+                "Áp dụng yêu cầu chỉnh hạn mức",
+                key=f"apply_ai_budget_adjustment:{widget_scope}:{revision}",
+                use_container_width=True,
+            ):
+                if not instruction.strip():
+                    st.warning("Nhập yêu cầu điều chỉnh trước.")
+                else:
+                    try:
+                        adjusted_plan = request(
+                            "budget.plan.adjust",
+                            {
+                                "instruction": instruction.strip(),
+                                "monthly_net_income_vnd": int(profile["income"]),
+                                "allocations": edited_allocations,
+                            },
+                        )
+                        if adjusted_plan.get("clarification"):
+                            st.info(adjusted_plan["clarification"])
+                        else:
+                            st.session_state["ai_budget_plan"] = adjusted_plan
+                            st.session_state[revision_key] = revision + 1
+                            st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = (
+                                adjusted_plan["adjustment_summary"]
+                            )
+                            st.rerun()
+                    except Exception as error:
+                        st.error(f"Không áp dụng được yêu cầu: {error}")
+
+            allocated = sum(item["amount_vnd"] for item in edited_allocations)
+            planned_saving = int(profile["income"]) - allocated
+            save_col.metric("Dự kiến dành cho tiết kiệm", format_vnd(planned_saving))
+            st.caption(
+                f"Áp dụng cho tháng {selected_month.month:02d}/{selected_month.year}. "
+                "Khoản tiết kiệm là dự kiến, không phải số tiền đã ghi nhận. "
+                "Khi xác nhận, hạn mức danh mục hiện tại của tháng này sẽ được thay thế."
+            )
+            if st.button(
+                "Xác nhận và lưu ngân sách", key=f"confirm_ai_budget_plan:{widget_scope}",
+                type="primary", use_container_width=True,
+            ):
+                if allocated > int(plan["spending_cap_vnd"]):
+                    st.error("Tổng hạn mức vượt trần 80% thu nhập. Hãy giảm một hoặc nhiều mục.")
+                else:
+                    try:
+                        result = request(
+                            "budget.plan.save",
+                            {
+                                "budget_month": selected_month,
+                                "monthly_net_income_vnd": int(profile["income"]),
+                                "lifestyle_description": profile["lifestyle"],
+                                "income_is_recurring": profile["recurring"],
+                                "payday": profile["payday"],
+                                "allocations": edited_allocations,
+                            },
+                        )
+                        st.session_state["ai_budget_plan"] = None
+                        st.session_state["ai_budget_plan_profile"] = None
+                        st.session_state[profile_key] = {
+                            "income": int(profile["income"]),
+                            "payday": profile["payday"],
+                            "recurring": profile["recurring"],
+                            "lifestyle": profile["lifestyle"],
+                        }
+                        st.session_state[f"ai_budget_plan_saved_message:{widget_scope}"] = (
+                            "Đã lưu hạn mức chi " + format_vnd(result["allocated_vnd"])
+                            + " và khoản dự kiến tiết kiệm "
+                            + format_vnd(result["planned_saving_vnd"]) + "."
+                        )
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Không lưu được ngân sách: {error}")
+
+
 def render_ai_assistant() -> None:
     st.markdown(_AI_STYLES, unsafe_allow_html=True)
     render_page_header(
         "Trợ lý tài chính AI",
-        "Hỏi về chi tiêu hoặc ghi nhận giao dịch bằng ngôn ngữ tự nhiên.",
+        "Hỏi về chi tiêu, ghi giao dịch hoặc tạo kế hoạch ngân sách cá nhân.",
     )
     st.markdown(
         '<div class="ai-status"><span class="ai-status-dot"></span>'
         'Phân tích theo dữ liệu tài khoản đang đăng nhập</div>',
         unsafe_allow_html=True,
     )
-    question_tab, transaction_tab = st.tabs(
-        ["Hỏi đáp tài chính", "Ghi giao dịch bằng AI"]
+    question_tab, transaction_tab, budget_tab = st.tabs(
+        ["Hỏi đáp tài chính", "Ghi giao dịch bằng AI", "Tạo ngân sách bằng AI"]
     )
 
     with transaction_tab:
@@ -94,6 +388,7 @@ def render_ai_assistant() -> None:
             height=120,
         )
         if st.button("Phân tích giao dịch", key="analyze_transactions", type="primary", use_container_width=True):
+            st.session_state["ai_transaction_saved"] = []
             if not text.strip():
                 st.warning("Vui lòng nhập nội dung giao dịch trước khi phân tích.")
                 st.session_state["ai_transaction_result"] = None
@@ -215,6 +510,9 @@ def render_ai_assistant() -> None:
             ])
             with section_container():
                 st.dataframe(display, hide_index=True, use_container_width=True)
+
+    with budget_tab:
+        _render_ai_budget_planner()
 
     with question_tab:
         st.markdown('<div class="ai-section-title">Trò chuyện về tài chính</div>', unsafe_allow_html=True)

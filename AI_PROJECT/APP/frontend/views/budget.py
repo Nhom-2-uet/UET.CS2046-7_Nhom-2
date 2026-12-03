@@ -816,6 +816,11 @@ def render_budget() -> None:
                     "month": selected_month.month,
                     "year": selected_month.year,
                 })
+                commentary = insight_result.get("ai_commentary")
+                if commentary:
+                    st.markdown(commentary)
+                elif not insight_result.get("ai_commentary_available", True):
+                    st.caption("Chưa tạo được nhận xét AI; bên dưới là các nhận xét theo số liệu tính sẵn.")
                 for insight in insight_result.get("insights", []):
                     level = insight.get("level")
                     message = insight.get("text", "")

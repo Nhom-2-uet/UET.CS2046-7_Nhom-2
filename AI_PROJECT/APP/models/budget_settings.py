@@ -13,6 +13,9 @@ class BudgetSettings:
     payday: int | None
     reserve_rate: Decimal
     updated_at: datetime
+    monthly_net_income_vnd: int | None = None
+    lifestyle_description: str | None = None
+    income_is_recurring: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.reserve_rate <= 1:

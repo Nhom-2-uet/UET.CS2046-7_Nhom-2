@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS budget_settings (
     weekend_daily_limit_vnd BIGINT UNSIGNED NOT NULL DEFAULT 0,
     payday TINYINT UNSIGNED,
     reserve_rate DECIMAL(5, 4) NOT NULL DEFAULT 0.1000,
+    monthly_net_income_vnd BIGINT UNSIGNED,
+    lifestyle_description VARCHAR(1000),
+    income_is_recurring BOOLEAN NOT NULL DEFAULT FALSE,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         ON UPDATE CURRENT_TIMESTAMP,
 

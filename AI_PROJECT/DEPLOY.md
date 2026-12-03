@@ -8,7 +8,7 @@ không thể được app trên cloud sử dụng.
 
 1. Tạo một MySQL-compatible TiDB Cloud Starter instance trong [TiDB Cloud](https://tidbcloud.com/). Gói Starter có hạn mức miễn phí hàng tháng; khi hết hạn mức, database có thể bị giới hạn kết nối/hoạt động.
 2. Chọn chế độ **MySQL Compatible** và vùng AWS; tạo instance với spending limit bằng 0 để giữ trong hạn mức miễn phí.
-3. Trong SQL Editor, mở kết nối tới instance rồi chạy nội dung `database/schema.sql` để tạo database, bảng và danh mục ban đầu. Nếu database đã tồn tại, chạy các migration chưa áp dụng trong `database/migrations/`; riêng hạn mức theo danh mục cần `003_add_category_budgets.sql`.
+3. Trong SQL Editor, mở kết nối tới instance rồi chạy nội dung `database/schema.sql` để tạo database, bảng và danh mục ban đầu. Nếu database đã tồn tại, chạy các migration chưa áp dụng trong `database/migrations/` theo thứ tự; migration `004_add_ai_budget_profile.sql` bổ sung các cột thu nhập/lối sống cho đề xuất ngân sách AI.
 4. Ở trang instance, bấm **Connect** → **Public** → **General**, tạo password và ghi lại host, port, username. TiDB Starter yêu cầu TLS; với Streamlit Cloud, dùng CA bundle mặc định `/etc/ssl/certs/ca-certificates.crt`.
 
 ## Đưa mã nguồn lên GitHub
