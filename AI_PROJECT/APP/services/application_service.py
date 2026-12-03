@@ -479,6 +479,20 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     if command == "expense.delete":
         return expenses.delete_required_expense(user_id, data["expense_id"])
     if command == "goal.list":
+        # Goal hết hạn được tự hoàn thành khi số dư thực tế (thu trừ chi)
+        # lớn hơn mục tiêu. Lấy toàn bộ giao dịch để tính số dư ngân hàng.
+        all_goals = goals.get_saving_goals(user_id)
+        active_expired = [
+            goal for goal in all_goals
+            if goal.status == "active" and goal.deadline <= date.today()
+        ]
+        if active_expired:
+            balance = FinanceService.summarize_transactions(
+                list_transactions(user_id, None, None)
+            )["summary"]["net_balance"]
+            for goal in active_expired:
+                if balance > goal.target_amount_vnd:
+                    goals.complete_saving_goal(user_id, goal.goal_id, int(balance))
         return goals.get_saving_goals(user_id, data.get("status"))
     if command == "goal.create":
         return goals.create_saving_goal(
@@ -491,7 +505,12 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     if command == "goal.cancel":
         return goals.cancel_saving_goal(user_id, data["goal_id"])
     if command == "goal.complete":
-        return goals.complete_saving_goal(user_id, int(data["goal_id"]))
+        balance = FinanceService.summarize_transactions(
+            list_transactions(user_id, None, None)
+        )["summary"]["net_balance"]
+        return goals.complete_saving_goal(
+            user_id, int(data["goal_id"]), int(balance)
+        )
     if command == "goal.history":
         return goals.get_daily_progress_history(
             user_id,
