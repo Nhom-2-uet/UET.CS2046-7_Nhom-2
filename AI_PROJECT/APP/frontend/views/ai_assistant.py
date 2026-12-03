@@ -270,6 +270,9 @@ def _render_ai_budget_planner() -> None:
                     why_col.caption(item["rationale"])
 
             adjustment_key = f"ai_plan_adjustment:{widget_scope}:{revision}"
+            pending_instruction_key = f"ai_budget_pending_instruction:{widget_scope}"
+            clarification_key = f"ai_budget_clarification:{widget_scope}"
+            clarification_attempt_key = f"ai_budget_clarification_attempt:{widget_scope}"
             instruction = st.text_area(
                 "Yêu cầu chỉnh hạn mức bằng lời",
                 placeholder=(
@@ -298,8 +301,14 @@ def _render_ai_budget_planner() -> None:
                             },
                         )
                         if adjusted_plan.get("clarification"):
-                            st.info(adjusted_plan["clarification"])
+                            st.session_state[pending_instruction_key] = instruction.strip()
+                            st.session_state[clarification_key] = adjusted_plan["clarification"]
+                            st.session_state[clarification_attempt_key] = int(
+                                st.session_state.get(clarification_attempt_key, 0)
+                            ) + 1
                         else:
+                            st.session_state.pop(pending_instruction_key, None)
+                            st.session_state.pop(clarification_key, None)
                             st.session_state["ai_budget_plan"] = adjusted_plan
                             st.session_state[revision_key] = revision + 1
                             st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = (
@@ -308,6 +317,50 @@ def _render_ai_budget_planner() -> None:
                             st.rerun()
                     except Exception as error:
                         st.error(f"Không áp dụng được yêu cầu: {error}")
+
+            pending_instruction = st.session_state.get(pending_instruction_key)
+            pending_clarification = st.session_state.get(clarification_key)
+            if pending_instruction and pending_clarification:
+                st.info(pending_clarification)
+                attempt = int(st.session_state.get(clarification_attempt_key, 1))
+                with st.form(f"ai_budget_clarification_form:{widget_scope}:{revision}:{attempt}"):
+                    clarification_answer = st.text_input(
+                        "Trả lời để AI hoàn tất yêu cầu",
+                        key=f"ai_budget_clarification_answer:{widget_scope}:{revision}:{attempt}",
+                        placeholder="Ví dụ: Đặt thành 120.000đ; hoặc: Mục Cà phê.",
+                    )
+                    clarification_submitted = st.form_submit_button(
+                        "Gửi câu trả lời", use_container_width=True
+                    )
+                if clarification_submitted:
+                    if not clarification_answer.strip():
+                        st.warning("Nhập câu trả lời để tiếp tục.")
+                    else:
+                        try:
+                            adjusted_plan = request(
+                                "budget.plan.adjust",
+                                {
+                                    "instruction": pending_instruction,
+                                    "clarification_answer": clarification_answer.strip(),
+                                    "monthly_net_income_vnd": int(profile["income"]),
+                                    "allocations": edited_allocations,
+                                },
+                            )
+                            if adjusted_plan.get("clarification"):
+                                st.session_state[clarification_key] = adjusted_plan["clarification"]
+                                st.session_state[clarification_attempt_key] = attempt + 1
+                                st.rerun()
+                            else:
+                                st.session_state.pop(pending_instruction_key, None)
+                                st.session_state.pop(clarification_key, None)
+                                st.session_state["ai_budget_plan"] = adjusted_plan
+                                st.session_state[revision_key] = revision + 1
+                                st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = (
+                                    adjusted_plan["adjustment_summary"]
+                                )
+                                st.rerun()
+                        except Exception as error:
+                            st.error(f"Không áp dụng được câu trả lời: {error}")
 
             allocated = sum(item["amount_vnd"] for item in edited_allocations)
             planned_saving = int(profile["income"]) - allocated

@@ -85,6 +85,9 @@ def _parse_amount_from_question(question: str) -> int | None:
 def _normalize_command_text(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value.casefold())
     without_marks = "".join(char for char in decomposed if not unicodedata.combining(char))
+    # Vietnamese đ is not decomposed by NFKD, so map it explicitly; otherwise
+    # “đều” becomes “đeu” and never matches the “deu” command keywords.
+    without_marks = without_marks.replace("đ", "d")
     return re.sub(r"[^a-z0-9]+", " ", without_marks).strip()
 
 
@@ -128,6 +131,93 @@ def _parse_direct_budget_adjustment(
         category=matches[0],
         amount_vnd=amount,
     )
+
+
+def _parse_equal_budget_distribution(
+    instruction: str,
+    category_names: list[str],
+) -> set[str] | None:
+    """Recognize requests to split the current envelope evenly across categories."""
+    normalized = _normalize_command_text(instruction)
+    equal_phrases = (
+        "chia deu", "phan bo deu", "chia dong deu", "chia bang nhau",
+        "phan chia deu", "chia deu tien",
+    )
+    if not any(phrase in normalized for phrase in equal_phrases):
+        return None
+
+    exclusion_phrases = ("tru ", "ngoai tru ", "khong gom ", "khong tinh ")
+    if not any(phrase in normalized for phrase in exclusion_phrases):
+        return set()
+
+    matches = {
+        name for name in category_names
+        if _normalize_command_text(name)
+        and _normalize_command_text(name) in normalized
+    }
+    if not matches:
+        return None
+    return matches
+
+
+def _parse_budget_generation_preferences(
+    description: str,
+    category_names: list[str],
+) -> tuple[bool, set[str], str | None]:
+    """Extract equal-split, exclusive-category, and no-spend preferences."""
+    normalized = _normalize_command_text(description)
+    equal_split = any(phrase in normalized for phrase in (
+        "chia deu", "phan bo deu", "chia dong deu", "chia bang nhau",
+        "phan chia deu", "chia deu tien",
+    ))
+    no_spend_cues = (
+        "khong mat tien", "khong chi", "khong tieu", "khong phat sinh",
+        "khong can chi", "khong ton tien", "khong dung tien",
+    )
+    has_exclusion_marker = any(phrase in normalized for phrase in (
+        "tru muc ", "tru danh muc ", "ngoai tru ", "khong gom ", "khong tinh ",
+    ))
+    has_no_spend_cue = any(phrase in normalized for phrase in no_spend_cues)
+    mentioned_categories = {
+        name for name in category_names
+        if _normalize_command_text(name)
+        and _normalize_command_text(name) in normalized
+    }
+    exclusive_cues = (
+        "chi danh tien cho ", "chi danh cho ", "chi duy nhat cho ",
+        "chi tieu chi cho ", "toan bo tien cho ",
+    )
+    only_category = (
+        next(iter(mentioned_categories))
+        if len(mentioned_categories) == 1
+        and any(cue in normalized for cue in exclusive_cues)
+        else None
+    )
+    if only_category:
+        return False, set(category_names) - {only_category}, only_category
+
+    excluded = mentioned_categories if has_no_spend_cue or has_exclusion_marker else set()
+    return equal_split, excluded, None
+
+
+def _parse_explicit_no_spend_categories(
+    instruction: str,
+    category_names: list[str],
+) -> set[str]:
+    """Reliably identify categories named in direct no-spend statements."""
+    normalized = _normalize_command_text(instruction)
+    no_spend_phrases = (
+        "khong chi tien cho ", "khong chi cho ",
+        "khong tieu tien cho ", "khong ton tien cho ",
+        "khong mat tien cho ", "khong phat sinh chi phi cho ",
+    )
+    if not any(phrase in normalized for phrase in no_spend_phrases):
+        return set()
+    return {
+        name for name in category_names
+        if _normalize_command_text(name)
+        and _normalize_command_text(name) in normalized
+    }
 
 
 def _build_finance_answer(question: str, user_id: int) -> dict[str, Any]:
@@ -460,40 +550,91 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             raise ValueError("Thu nhập tháng phải lớn hơn 1 VND.")
         categories = get_categories("expense")
         category_names = [item["name"] for item in categories]
-        proposal = propose_category_budget(
-            income,
-            str(data.get("lifestyle_description", "")),
-            data.get("fixed_monthly_expenses", []),
-            category_names,
+        lifestyle_description = str(data.get("lifestyle_description", ""))
+        equal_split, excluded_categories, only_category = _parse_budget_generation_preferences(
+            lifestyle_description, category_names
         )
-        allowed = set(category_names)
+        eligible_categories = [
+            category for category in category_names
+            if category not in excluded_categories
+        ]
+        if not eligible_categories:
+            raise ValueError("Tất cả danh mục đều bị loại trừ; hãy giữ lại ít nhất một mục để phân bổ.")
+
         weights: dict[str, int] = {}
         rationales: dict[str, str] = {}
-        for item in proposal.allocations:
-            if item.category not in allowed or item.category in weights:
-                raise ValueError("AI trả về danh mục không hợp lệ hoặc bị lặp.")
-            weights[item.category] = item.priority_weight
-            rationales[item.category] = item.rationale
+        if only_category:
+            # “Chỉ dành tiền cho Mua sắm” is an exclusive allocation request.
+            weights = {only_category: 1}
+            rationales = {only_category: f"Toàn bộ trần chi tiêu được dành cho {only_category} theo yêu cầu."}
+            explanation = f"Chỉ phân bổ ngân sách cho {only_category}; các danh mục còn lại được đặt 0đ."
+        elif equal_split:
+            # “Chia đều” is a precise arithmetic rule; AI should not turn it into
+            # approximate priorities or give excluded categories a minimum share.
+            weights = {category: 1 for category in eligible_categories}
+            rationales = {
+                category: "Được chia đều theo yêu cầu của bạn."
+                for category in eligible_categories
+            }
+            explanation = "Phân bổ đều cho các danh mục được giữ lại sau khi loại trừ mục không phát sinh chi tiêu."
+        else:
+            proposal = propose_category_budget(
+                income,
+                lifestyle_description,
+                data.get("fixed_monthly_expenses", []),
+                eligible_categories,
+            )
+            allowed = set(eligible_categories)
+            for item in proposal.allocations:
+                if item.category not in allowed or item.category in weights:
+                    raise ValueError("AI trả về danh mục không hợp lệ hoặc bị lặp.")
+                weights[item.category] = item.priority_weight
+                rationales[item.category] = item.rationale
 
-        # Preserve complete category coverage even if the model omits a row.
-        for category in category_names:
-            weights.setdefault(category, 1)
-            rationales.setdefault(category, "Mức phân bổ cơ bản để giữ hạn mức cho danh mục này.")
+            # Keep a baseline only for eligible categories omitted by the model.
+            for category in eligible_categories:
+                weights.setdefault(category, 1)
+                rationales.setdefault(category, "Mức phân bổ cơ bản cho danh mục này.")
+            explanation = proposal.explanation
 
         spending_cap = income * 80 // 100
         total_weight = sum(weights.values())
-        allocations = [
-            {
-                "category": category,
-                "amount_vnd": spending_cap * weights[category] // total_weight,
-                "rationale": rationales[category],
+        if only_category:
+            amounts = {only_category: spending_cap}
+        elif equal_split:
+            equal_amount, remainder = divmod(spending_cap, len(eligible_categories))
+            amounts = {
+                category: equal_amount + (1 if index < remainder else 0)
+                for index, category in enumerate(eligible_categories)
             }
-            for category in category_names
-        ]
+        else:
+            amounts = {
+                category: spending_cap * weights[category] // total_weight
+                for category in eligible_categories
+            }
+
+        allocations = []
+        for category in category_names:
+            if category in excluded_categories:
+                allocations.append({
+                    "category": category,
+                    "amount_vnd": 0,
+                    "rationale": (
+                        f"Bạn chỉ dành ngân sách cho {only_category}."
+                        if only_category
+                        else "Bạn cho biết không phát sinh chi tiêu cho danh mục này."
+                    ),
+                })
+            else:
+                allocations.append({
+                    "category": category,
+                    "amount_vnd": amounts[category],
+                    "rationale": rationales[category],
+                })
         allocated = sum(item["amount_vnd"] for item in allocations)
-        # Distribute integer-rounding remainder to the highest-priority category.
-        if allocations:
-            priority_category = max(category_names, key=lambda name: weights[name])
+        # Spend any weighted-allocation rounding remainder on the highest priority.
+        if allocations and not equal_split and not only_category:
+            priority_category = max(eligible_categories, key=lambda name: weights[name])
             next(item for item in allocations if item["category"] == priority_category)["amount_vnd"] += spending_cap - allocated
         allocated = sum(item["amount_vnd"] for item in allocations)
         return {
@@ -502,7 +643,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             "allocated_vnd": allocated,
             "planned_saving_vnd": income - allocated,
             "allocations": allocations,
-            "explanation": proposal.explanation,
+            "explanation": explanation,
         }
     if command == "budget.plan.adjust":
         income = int(data["monthly_net_income_vnd"])
@@ -526,23 +667,171 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 "rationale": str(item.get("rationale", "")),
             }
         current_rows = [current[name] for name in category_names if name in current]
-        instruction = str(data.get("instruction", ""))
-        direct_operation = _parse_direct_budget_adjustment(instruction, category_names)
-        if direct_operation:
-            # Explicit commands such as “chỉnh hạn mức cà phê thành 800k” are
-            # deterministic: do not let the language model reinterpret them.
-            operations = [direct_operation]
+        original_instruction = str(data.get("instruction", "")).strip()
+        clarification_answer = str(data.get("clarification_answer", "")).strip()
+        instruction = original_instruction
+        if clarification_answer:
+            instruction = f"{original_instruction}\nNgười dùng làm rõ: {clarification_answer}"
+        equal_distribution_exclusions = _parse_equal_budget_distribution(
+            instruction, category_names
+        )
+        normalized_instruction = _normalize_command_text(instruction)
+        equal_phrases = ("chia deu", "phan bo deu", "chia dong deu", "chia bang nhau", "phan chia deu")
+        has_equal_request = any(phrase in normalized_instruction for phrase in equal_phrases)
+        has_exclusion_marker = any(phrase in normalized_instruction for phrase in (
+            "tru muc ", "tru danh muc ", "ngoai tru ", "khong gom ", "khong tinh ",
+        ))
+        if has_equal_request and has_exclusion_marker and equal_distribution_exclusions is None:
+            return {"clarification": "Bạn muốn loại trừ danh mục nào khỏi phép chia đều? Hãy nêu tên danh mục."}
+
+        _, excluded_categories, only_category = _parse_budget_generation_preferences(
+            instruction, category_names
+        )
+        excluded_categories |= _parse_explicit_no_spend_categories(
+            instruction, category_names
+        )
+        total_to_distribute = sum(item["amount_vnd"] for item in current.values())
+        handled_reallocation = False
+        if only_category:
+            for name in category_names:
+                if name not in current:
+                    current[name] = {"category": name, "amount_vnd": 0, "rationale": ""}
+                current[name]["amount_vnd"] = total_to_distribute if name == only_category else 0
+                current[name]["rationale"] = (
+                    f"Toàn bộ hạn mức được dành cho {only_category}." if name == only_category
+                    else f"Bạn chỉ dành ngân sách cho {only_category}."
+                )
+            operations = []
+            handled_reallocation = True
+            adjustment_summary = f"Đã dành toàn bộ {total_to_distribute:,} đ cho {only_category}; các mục khác về 0 đ."
+        elif equal_distribution_exclusions is not None:
+            eligible = [
+                name for name in category_names
+                if name not in equal_distribution_exclusions
+            ]
+            if not eligible:
+                raise ValueError("Không còn danh mục nào để chia ngân sách.")
+            base_amount, remainder = divmod(total_to_distribute, len(eligible))
+            for name in category_names:
+                if name not in current:
+                    current[name] = {
+                        "category": name,
+                        "amount_vnd": 0,
+                        "rationale": "",
+                    }
+                if name in equal_distribution_exclusions:
+                    current[name]["amount_vnd"] = 0
+                    current[name]["rationale"] = "Đã loại khỏi phân bổ theo yêu cầu."
+                else:
+                    current[name]["amount_vnd"] = base_amount + (1 if remainder > 0 else 0)
+                    current[name]["rationale"] = "Được chia đều theo yêu cầu của bạn."
+                    remainder = max(0, remainder - 1)
+            operations = []
+            adjustment_summary = (
+                "Đã chia đều ngân sách hiện có cho "
+                f"{len(eligible)} danh mục; loại trừ {len(equal_distribution_exclusions)} danh mục."
+                if equal_distribution_exclusions
+                else f"Đã chia đều ngân sách hiện có cho {len(eligible)} danh mục."
+            )
+            handled_reallocation = True
+        elif excluded_categories:
+            eligible = [name for name in category_names if name not in excluded_categories]
+            if not eligible:
+                raise ValueError("Không còn danh mục nào để nhận phần ngân sách được phân bổ lại.")
+            for name in category_names:
+                if name not in current:
+                    current[name] = {"category": name, "amount_vnd": 0, "rationale": ""}
+            # Ask AI to rank only the categories the user still spends on;
+            # arithmetic and the excluded category's zero limit stay deterministic.
+            proposal = propose_category_budget(income, instruction, [], eligible)
+            weights: dict[str, int] = {}
+            rationales: dict[str, str] = {}
+            for item in proposal.allocations:
+                if item.category not in eligible or item.category in weights:
+                    raise ValueError("AI trả về danh mục không hợp lệ hoặc bị lặp.")
+                weights[item.category] = item.priority_weight
+                rationales[item.category] = item.rationale
+            for name in eligible:
+                weights.setdefault(name, 1)
+                rationales.setdefault(name, "Mức phân bổ cơ bản cho danh mục này.")
+            total_weight = sum(weights.values())
+            amounts = {
+                name: total_to_distribute * weights[name] // total_weight
+                for name in eligible
+            }
+            remainder = total_to_distribute - sum(amounts.values())
+            priority_category = max(eligible, key=lambda name: weights[name])
+            amounts[priority_category] += remainder
+            for name in category_names:
+                current[name]["amount_vnd"] = 0 if name in excluded_categories else amounts[name]
+                current[name]["rationale"] = (
+                    "Không phát sinh chi tiêu theo yêu cầu của bạn."
+                    if name in excluded_categories
+                    else rationales[name]
+                )
+            operations = []
+            handled_reallocation = True
+            adjustment_summary = (
+                "Đã đưa " + ", ".join(sorted(excluded_categories))
+                + " về 0 đ và dùng AI phân bổ lại ngân sách cho các mục còn lại theo mức độ cần thiết."
+            )
         else:
-            parsed = parse_budget_adjustment(instruction, current_rows, category_names)
-            if parsed.clarification:
-                return {"clarification": parsed.clarification}
-            operations = parsed.operations
-        if not operations:
+            direct_operation = _parse_direct_budget_adjustment(instruction, category_names)
+            mentioned_categories = {
+                name for name in category_names
+                if _normalize_command_text(name) in normalized_instruction
+            }
+            lifestyle_cues = ("thuong ", "hay ", "can ", "uu tien ", "phan lon ", "muon danh ")
+            is_lifestyle_replan = (
+                direct_operation is None
+                and len(mentioned_categories) >= 2
+                and any(cue in normalized_instruction for cue in lifestyle_cues)
+                and not _parse_amount_from_question(instruction)
+            )
+            if is_lifestyle_replan:
+                proposal = propose_category_budget(
+                    income, instruction, [], category_names
+                )
+                # This is a separate request from plan generation, so these
+                # accumulators must be initialized in the adjustment branch too.
+                weights: dict[str, int] = {}
+                rationales: dict[str, str] = {}
+                for item in proposal.allocations:
+                    if item.category not in allowed or item.category in weights:
+                        raise ValueError("AI trả về danh mục không hợp lệ hoặc bị lặp.")
+                    weights[item.category] = item.priority_weight
+                    rationales[item.category] = item.rationale
+                for name in category_names:
+                    weights.setdefault(name, 1)
+                    rationales.setdefault(name, "Mức phân bổ cơ bản cho danh mục này.")
+                spending_cap = income * 80 // 100
+                total_weight = sum(weights.values())
+                amounts = {name: spending_cap * weights[name] // total_weight for name in category_names}
+                remainder = spending_cap - sum(amounts.values())
+                amounts[max(category_names, key=lambda name: weights[name])] += remainder
+                for name in category_names:
+                    current[name] = {
+                        "category": name,
+                        "amount_vnd": amounts[name],
+                        "rationale": rationales[name],
+                    }
+                operations = []
+                handled_reallocation = True
+                adjustment_summary = "Đã tạo lại phân bổ theo các ưu tiên trong mô tả; hãy kiểm tra bản xem trước."
+            elif direct_operation:
+                operations = [direct_operation]
+            else:
+                parsed = parse_budget_adjustment(instruction, current_rows, category_names)
+                if parsed.clarification:
+                    return {"clarification": parsed.clarification}
+                operations = parsed.operations
+        if not handled_reallocation and not operations:
             return {"clarification": "Mình chưa xác định được danh mục, thao tác hoặc số tiền. Bạn hãy viết rõ hơn."}
 
         explicit_amount = (
-            _parse_amount_from_question(instruction)
-            if len(operations) == 1 else None
+            _parse_amount_from_question(clarification_answer)
+            or _parse_amount_from_question(original_instruction)
+            if not handled_reallocation and len(operations) == 1 else None
         )
         for operation in operations:
             if operation.category not in allowed:
@@ -584,7 +873,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             "allocated_vnd": allocated,
             "planned_saving_vnd": income - allocated,
             "allocations": allocations,
-            "adjustment_summary": f"Đã áp dụng {len(operations)} điều chỉnh vào bản xem trước.",
+            "adjustment_summary": adjustment_summary if handled_reallocation else f"Đã áp dụng {len(operations)} điều chỉnh vào bản xem trước.",
         }
     if command == "budget.plan.save":
         recurring = data.get("income_is_recurring", False)
