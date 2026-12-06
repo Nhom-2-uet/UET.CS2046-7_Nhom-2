@@ -17,8 +17,9 @@ except ModuleNotFoundError:
 _NOTIFICATION_AFFECTING_WRITES = {
     "transaction.create", "transaction.create_many", "transaction.update",
     "transaction.delete", "budget.save", "budget.category.save",
-    "budget.category.delete", "budget.plan.save", "goal.create", "goal.update", "goal.cancel",
-    "goal.complete",
+    "budget.category.delete", "budget.plan.save", "budget.category.rebalance",
+    "goal.create", "goal.update", "goal.cancel",
+    "goal.complete", "notification.resolve", "notification.clear",
 }
 
 
@@ -35,17 +36,39 @@ def request(command: str, payload: dict[str, Any] | None = None) -> Any:
     """Send a command and invalidate the session's derived notice snapshot on writes."""
     request_data = dict(payload or {})
     user_id = None
-    if command.startswith(("transaction.", "budget.", "expense.", "goal.", "finance.")):
+    if command.startswith(("transaction.", "budget.", "expense.", "goal.", "finance.", "notification.")):
         user_id = get_user_id()
         if user_id is None:
             raise ValueError("Vui lòng đăng nhập để thực hiện thao tác này.")
         request_data["user_id"] = user_id
     result = dispatch(command, request_data)
+    if user_id is not None and command == "budget.save" and _write_succeeded(command, result):
+        widget_scope = str(user_id)
+        # The AI page caches its profile and number_input value in Streamlit state.
+        # Drop both so the next visit picks up the income just saved in Budget.
+        for key in (
+            f"ai_budget_saved_profile:{widget_scope}",
+            f"ai_budget_profile_load_error:{widget_scope}",
+            f"ai_plan_monthly_income:{widget_scope}",
+            f"ai_plan_budget_percent:{widget_scope}",
+            "ai_budget_plan",
+            "ai_budget_plan_profile",
+        ):
+            st.session_state.pop(key, None)
     if (
         user_id is not None
         and command in _NOTIFICATION_AFFECTING_WRITES
         and _write_succeeded(command, result)
     ):
+        if command not in {"notification.resolve", "notification.clear"}:
+            try:
+                dispatch("notification.sync", {
+                    "user_id": user_id,
+                    "month": date.today().replace(day=1),
+                })
+            except Exception:
+                # A notification outage must not roll back a successful user action.
+                pass
         snapshot = st.session_state.get("notification_center_snapshot")
         if isinstance(snapshot, dict) and snapshot.get("user_id") == user_id:
             st.session_state.pop("notification_center_snapshot", None)

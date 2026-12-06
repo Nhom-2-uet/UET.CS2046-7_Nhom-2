@@ -30,3 +30,6 @@ class SavingGoal:
 
     # Quỹ đệm không âm; chi vượt sẽ dùng quỹ này trước.
     buffer_vnd: int = 0
+
+    # purchase goals spend from the wallet when completed; accumulate goals do not.
+    goal_type: Literal["purchase", "accumulate"] = "accumulate"

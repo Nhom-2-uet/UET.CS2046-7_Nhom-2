@@ -11,6 +11,7 @@ from APP.services import user_service
 from APP.schemas.budget_schema import BudgetAdjustmentOperation
 from services.logic.analytics.finance_service import FinanceService
 from services.logic.analytics.insight_service import InsightService
+from services.logic.analytics.notification_service import NotificationService
 from services.ai_service import (
     answer_finance_question,
     explain_finance_result,
@@ -101,15 +102,8 @@ def _parse_direct_budget_adjustment(
     if amount is None:
         return None
 
-    if any(phrase in normalized for phrase in ("tang them", "cong them")):
-        action = "increase"
-    elif any(phrase in normalized for phrase in ("giam them", "giam bot", "bot di")):
-        action = "decrease"
-    elif any(verb in normalized.split() for verb in ("dat", "chinh", "doi", "sua")) and any(
-        marker in normalized.split() for marker in ("thanh", "la", "bang", "muc")
-    ):
-        action = "set"
-    else:
+    action = _explicit_budget_adjustment_action(normalized)
+    if action is None:
         return None
 
     normalized_categories = {
@@ -133,6 +127,43 @@ def _parse_direct_budget_adjustment(
     )
 
 
+def _explicit_budget_adjustment_action(normalized: str) -> str | None:
+    if any(phrase in normalized for phrase in ("tang them", "cong them")):
+        return "increase"
+    if any(phrase in normalized for phrase in ("giam them", "giam bot", "bot di")):
+        return "decrease"
+    if any(verb in normalized.split() for verb in ("dat", "chinh", "doi", "sua")) and any(
+        marker in normalized.split() for marker in ("thanh", "la", "bang", "muc")
+    ):
+        return "set"
+    return None
+
+
+def _clarify_missing_budget_category(
+    instruction: str,
+    category_names: list[str],
+) -> str | None:
+    """Ask deterministically when a clear amount and action omit the category."""
+    amount = _parse_amount_from_question(instruction)
+    action = _explicit_budget_adjustment_action(_normalize_command_text(instruction))
+    if amount is None or action is None:
+        return None
+
+    normalized = _normalize_command_text(instruction)
+    mentioned = [
+        name for name in category_names
+        if _normalize_command_text(name) in normalized
+    ]
+    if len(mentioned) == 1:
+        return None
+
+    amount_text = f"{amount:,}".replace(",", ".")
+    verb = {"increase": "tăng thêm", "decrease": "giảm", "set": "đặt hạn mức"}[action]
+    if action == "set":
+        return f"Bạn muốn đặt hạn mức {amount_text} đồng cho danh mục nào?"
+    return f"Bạn muốn {verb} {amount_text} đồng cho danh mục nào?"
+
+
 def _parse_equal_budget_distribution(
     instruction: str,
     category_names: list[str],
@@ -146,8 +177,7 @@ def _parse_equal_budget_distribution(
     if not any(phrase in normalized for phrase in equal_phrases):
         return None
 
-    exclusion_phrases = ("tru ", "ngoai tru ", "khong gom ", "khong tinh ")
-    if not any(phrase in normalized for phrase in exclusion_phrases):
+    if not _has_equal_split_exclusion_marker(normalized):
         return set()
 
     matches = {
@@ -158,6 +188,15 @@ def _parse_equal_budget_distribution(
     if not matches:
         return None
     return matches
+
+
+def _has_equal_split_exclusion_marker(normalized: str) -> bool:
+    """Recognize explicit or vague exclusions attached to an equal-split request."""
+    exclusion_phrases = (
+        "tru ", "ngoai tru ", "khong gom ", "khong tinh ",
+        "khong su dung", "khong dung", "khong can", "khong nhu cau",
+    )
+    return any(phrase in normalized for phrase in exclusion_phrases)
 
 
 def _parse_budget_generation_preferences(
@@ -417,6 +456,8 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         "expense.update", "expense.delete", "goal.list", "goal.create",
         "goal.update", "goal.cancel", "goal.complete", "goal.history",
         "finance.ask", "finance.summary", "finance.budget_insight",
+        "notification.sync", "notification.list", "notification.resolve",
+        "notification.clear",
     }
     if command not in user_commands:
         raise ValueError(f"Lệnh không được hỗ trợ: {command}")
@@ -445,10 +486,13 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     if command == "budget.save":
         return budgets.save_budget_settings(
             user_id,
-            int(data["monthly_budget_vnd"]),
+            int(data.get("monthly_budget_vnd", 0)),
             data.get("payday"),
             int(data.get("weekday_daily_limit_vnd", 0)),
             int(data.get("weekend_daily_limit_vnd", 0)),
+            int(data.get("current_reserve_vnd", 0)),
+            int(data.get("monthly_net_income_vnd", 0)),
+            int(data.get("monthly_budget_percent", 70)),
         )
     if command == "budget.category.list":
         return category_budgets.get_category_budgets(
@@ -479,24 +523,11 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     if command == "expense.delete":
         return expenses.delete_required_expense(user_id, data["expense_id"])
     if command == "goal.list":
-        # Goal hết hạn được tự hoàn thành khi số dư thực tế (thu trừ chi)
-        # lớn hơn mục tiêu. Lấy toàn bộ giao dịch để tính số dư ngân hàng.
-        all_goals = goals.get_saving_goals(user_id)
-        active_expired = [
-            goal for goal in all_goals
-            if goal.status == "active" and goal.deadline <= date.today()
-        ]
-        if active_expired:
-            balance = FinanceService.summarize_transactions(
-                list_transactions(user_id, None, None)
-            )["summary"]["net_balance"]
-            for goal in active_expired:
-                if balance > goal.target_amount_vnd:
-                    goals.complete_saving_goal(user_id, goal.goal_id, int(balance))
         return goals.get_saving_goals(user_id, data.get("status"))
     if command == "goal.create":
         return goals.create_saving_goal(
-            user_id, data["name"], int(data["target_amount_vnd"]), data["deadline"]
+            user_id, data["name"], int(data["target_amount_vnd"]), data["deadline"],
+            data.get("goal_type", "accumulate"),
         )
     if command == "goal.update":
         return goals.update_saving_goal_details(
@@ -505,11 +536,10 @@ def execute(command: str, data: dict[str, Any]) -> Any:
     if command == "goal.cancel":
         return goals.cancel_saving_goal(user_id, data["goal_id"])
     if command == "goal.complete":
-        balance = FinanceService.summarize_transactions(
-            list_transactions(user_id, None, None)
-        )["summary"]["net_balance"]
         return goals.complete_saving_goal(
-            user_id, int(data["goal_id"]), int(balance)
+            user_id,
+            int(data["goal_id"]),
+            bool(data.get("deduct_from_wallet", False)),
         )
     if command == "goal.history":
         return goals.get_daily_progress_history(
@@ -518,6 +548,85 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             data.get("start_date"),
             data.get("end_date"),
         )
+    if command == "notification.sync":
+        return NotificationService.sync_user_events(
+            user_id, data.get("month", date.today().replace(day=1))
+        )
+    if command == "notification.list":
+        return NotificationService.list_events(user_id)
+    if command == "notification.clear":
+        return NotificationService.clear_events(user_id)
+    if command == "notification.resolve":
+        event_id = int(data["event_id"])
+        action = data["action"]
+        event = NotificationService.get_event(user_id, event_id)
+        if event is None or event["action_state"] != "pending":
+            return False
+        if event["event_type"] in {"goal_accumulate_ready", "goal_purchase_ready"}:
+            if action == "accepted":
+                goal = goals.complete_saving_goal(
+                    user_id,
+                    int(event["entity_id"]),
+                    bool(data.get("deduct_from_wallet", False)),
+                )
+                if goal is None:
+                    return False
+            elif action != "dismissed":
+                raise ValueError("Lựa chọn cho thông báo mục tiêu không hợp lệ.")
+        elif event["event_type"] == "category_exhausted":
+            if action != "read":
+                raise ValueError("Thông báo hạn mức chỉ có thể được đánh dấu đã đọc.")
+        elif event["event_type"] == "category_exceeded":
+            if action != "read":
+                raise ValueError("Thông báo hạn mức chỉ có thể được đánh dấu đã đọc.")
+        elif event["event_type"] == "unusual_transaction":
+            if action != "read":
+                raise ValueError("Thông báo giao dịch bất thường chỉ có thể được đánh dấu đã đọc.")
+        elif event["event_type"] == "monthly_budget_exceeded":
+            if action != "read":
+                raise ValueError("Thông báo vượt ngân sách tháng chỉ có thể được đánh dấu đã đọc.")
+        elif event["event_type"] == "category_rebalance":
+            if action == "accepted":
+                payload = event.get("payload") or {}
+                if payload.get("budget_month"):
+                    NotificationService.sync_user_events(
+                        user_id, date.fromisoformat(payload["budget_month"])
+                    )
+                    event = NotificationService.get_event(user_id, event_id) or event
+                    payload = event.get("payload") or {}
+                if not payload.get("feasible") or not payload.get("allocations"):
+                    raise ValueError("Đề xuất này không thể áp dụng vì hạn mức các mục còn lại không đủ.")
+                recommended = {
+                    int(item["category_id"]): item
+                    for item in payload["allocations"]
+                }
+                submitted = data.get("allocations") or payload["allocations"]
+                submitted_by_id = {int(item["category_id"]): item for item in submitted}
+                if len(submitted_by_id) != len(submitted) or set(submitted_by_id) != set(recommended):
+                    raise ValueError("Danh sách danh mục trong đề xuất đã thay đổi. Hãy mở lại bảng chỉnh sửa.")
+                total_reduction = 0
+                for category_id, item in submitted_by_id.items():
+                    new_limit = int(item["limit_vnd"])
+                    old_limit = int(recommended[category_id]["old_limit_vnd"])
+                    if new_limit < 0 or new_limit > old_limit:
+                        raise ValueError("Hạn mức mới phải nằm trong khoảng từ 0 đến hạn mức hiện tại.")
+                    total_reduction += old_limit - new_limit
+                if total_reduction != int(payload["overrun_vnd"]):
+                    raise ValueError(
+                        "Tổng phần giảm phải đúng bằng số tiền vượt ngân sách "
+                        f"({int(payload['overrun_vnd']):,} đ)."
+                    )
+                category_budgets.apply_category_rebalance(
+                    user_id,
+                    date.fromisoformat(payload["budget_month"]),
+                    [{"category_id": category_id, "limit_vnd": int(item["limit_vnd"])}
+                     for category_id, item in submitted_by_id.items()],
+                )
+            elif action != "dismissed":
+                raise ValueError("Lựa chọn cho đề xuất chia lại ngân sách không hợp lệ.")
+        else:
+            raise ValueError("Loại thông báo không được hỗ trợ.")
+        return NotificationService.resolve_event(user_id, event_id, action)
     if command == "finance.ask":
         return _build_finance_answer(data["question"], user_id)
     if command == "finance.summary":
@@ -565,6 +674,9 @@ def execute(command: str, data: dict[str, Any]) -> Any:
 
     if command == "budget.plan.generate":
         income = int(data["monthly_net_income_vnd"])
+        budget_percent = int(data.get("monthly_budget_percent", 70))
+        if not 0 <= budget_percent <= 100:
+            raise ValueError("Tỷ lệ ngân sách tháng phải nằm trong khoảng 0 đến 100%.")
         if income < 2:
             raise ValueError("Thu nhập tháng phải lớn hơn 1 VND.")
         categories = get_categories("expense")
@@ -573,6 +685,20 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         equal_split, excluded_categories, only_category = _parse_budget_generation_preferences(
             lifestyle_description, category_names
         )
+        normalized_description = _normalize_command_text(lifestyle_description)
+        has_exclusion_marker = _has_equal_split_exclusion_marker(normalized_description)
+        equal_distribution_exclusions = _parse_equal_budget_distribution(
+            lifestyle_description, category_names
+        )
+        if equal_split and has_exclusion_marker and equal_distribution_exclusions is None:
+            return {
+                "clarification": (
+                    "Bạn muốn bỏ qua danh mục nào vì không sử dụng? Vui lòng chọn danh mục đó "
+                    "để tôi chia đều ngân sách cho các mục còn lại."
+                )
+            }
+        if equal_split and equal_distribution_exclusions:
+            excluded_categories |= equal_distribution_exclusions
         eligible_categories = [
             category for category in category_names
             if category not in excluded_categories
@@ -602,6 +728,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 lifestyle_description,
                 data.get("fixed_monthly_expenses", []),
                 eligible_categories,
+                budget_percent,
             )
             allowed = set(eligible_categories)
             for item in proposal.allocations:
@@ -616,7 +743,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 rationales.setdefault(category, "Mức phân bổ cơ bản cho danh mục này.")
             explanation = proposal.explanation
 
-        spending_cap = income * 80 // 100
+        spending_cap = income * budget_percent // 100
         total_weight = sum(weights.values())
         if only_category:
             amounts = {only_category: spending_cap}
@@ -631,6 +758,10 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 category: spending_cap * weights[category] // total_weight
                 for category in eligible_categories
             }
+            # Match the lifestyle-replan path: assign rounding remainder to
+            # the highest-priority category so identical inputs yield identical limits.
+            remainder = spending_cap - sum(amounts.values())
+            amounts[max(eligible_categories, key=lambda name: weights[name])] += remainder
 
         allocations = []
         for category in category_names:
@@ -666,6 +797,9 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         }
     if command == "budget.plan.adjust":
         income = int(data["monthly_net_income_vnd"])
+        budget_percent = int(data.get("monthly_budget_percent", 70))
+        if not 0 <= budget_percent <= 100:
+            raise ValueError("Tỷ lệ ngân sách tháng phải nằm trong khoảng 0 đến 100%.")
         if income <= 0:
             raise ValueError("Thu nhập tháng phải lớn hơn 0.")
         categories = get_categories("expense")
@@ -697,11 +831,14 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         normalized_instruction = _normalize_command_text(instruction)
         equal_phrases = ("chia deu", "phan bo deu", "chia dong deu", "chia bang nhau", "phan chia deu")
         has_equal_request = any(phrase in normalized_instruction for phrase in equal_phrases)
-        has_exclusion_marker = any(phrase in normalized_instruction for phrase in (
-            "tru muc ", "tru danh muc ", "ngoai tru ", "khong gom ", "khong tinh ",
-        ))
+        has_exclusion_marker = _has_equal_split_exclusion_marker(normalized_instruction)
         if has_equal_request and has_exclusion_marker and equal_distribution_exclusions is None:
-            return {"clarification": "Bạn muốn loại trừ danh mục nào khỏi phép chia đều? Hãy nêu tên danh mục."}
+            return {
+                "clarification": (
+                    "Bạn muốn bỏ qua danh mục nào vì không sử dụng? Vui lòng chọn danh mục đó "
+                    "để tôi chia đều ngân sách cho các mục còn lại."
+                )
+            }
 
         _, excluded_categories, only_category = _parse_budget_generation_preferences(
             instruction, category_names
@@ -762,7 +899,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                     current[name] = {"category": name, "amount_vnd": 0, "rationale": ""}
             # Ask AI to rank only the categories the user still spends on;
             # arithmetic and the excluded category's zero limit stay deterministic.
-            proposal = propose_category_budget(income, instruction, [], eligible)
+            proposal = propose_category_budget(income, instruction, [], eligible, budget_percent)
             weights: dict[str, int] = {}
             rationales: dict[str, str] = {}
             for item in proposal.allocations:
@@ -809,7 +946,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             )
             if is_lifestyle_replan:
                 proposal = propose_category_budget(
-                    income, instruction, [], category_names
+                    income, instruction, [], category_names, budget_percent
                 )
                 # This is a separate request from plan generation, so these
                 # accumulators must be initialized in the adjustment branch too.
@@ -823,7 +960,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 for name in category_names:
                     weights.setdefault(name, 1)
                     rationales.setdefault(name, "Mức phân bổ cơ bản cho danh mục này.")
-                spending_cap = income * 80 // 100
+                spending_cap = income * budget_percent // 100
                 total_weight = sum(weights.values())
                 amounts = {name: spending_cap * weights[name] // total_weight for name in category_names}
                 remainder = spending_cap - sum(amounts.values())
@@ -840,6 +977,11 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             elif direct_operation:
                 operations = [direct_operation]
             else:
+                missing_category_question = _clarify_missing_budget_category(
+                    instruction, category_names
+                )
+                if missing_category_question:
+                    return {"clarification": missing_category_question}
                 parsed = parse_budget_adjustment(instruction, current_rows, category_names)
                 if parsed.clarification:
                     return {"clarification": parsed.clarification}
@@ -879,12 +1021,12 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             row["rationale"] = "Đã điều chỉnh theo yêu cầu của bạn."
 
         allocations = [current[name] for name in category_names if name in current]
-        spending_cap = income * 80 // 100
+        spending_cap = income * budget_percent // 100
         allocated = sum(item["amount_vnd"] for item in allocations)
         if allocated > spending_cap:
             raise ValueError(
                 f"Tổng hạn mức sau điều chỉnh là {allocated:,} đ, vượt trần "
-                f"80% là {spending_cap:,} đ. Hãy giảm mục khác hoặc chọn mức thấp hơn."
+                f"{budget_percent}% là {spending_cap:,} đ. Hãy giảm mục khác hoặc chọn mức thấp hơn."
             )
         return {
             "monthly_net_income_vnd": income,
@@ -906,5 +1048,6 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             recurring,
             data.get("payday"),
             data.get("allocations", []),
+            int(data.get("monthly_budget_percent", 70)),
         )
     raise ValueError(f"Lệnh không được hỗ trợ: {command}")

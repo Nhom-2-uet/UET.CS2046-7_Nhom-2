@@ -66,8 +66,11 @@ CREATE TABLE IF NOT EXISTS budget_settings (
     payday TINYINT UNSIGNED,
     reserve_rate DECIMAL(5, 4) NOT NULL DEFAULT 0.1000,
     monthly_net_income_vnd BIGINT UNSIGNED,
+    current_reserve_vnd BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    wallet_deduction_vnd BIGINT UNSIGNED NOT NULL DEFAULT 0,
     lifestyle_description VARCHAR(1000),
     income_is_recurring BOOLEAN NOT NULL DEFAULT FALSE,
+    monthly_budget_percent TINYINT UNSIGNED NOT NULL DEFAULT 70,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         ON UPDATE CURRENT_TIMESTAMP,
 
@@ -85,6 +88,7 @@ CREATE TABLE IF NOT EXISTS required_expenses (
     expense_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     user_id INT UNSIGNED NOT NULL,
     name VARCHAR(150) NOT NULL,
+    goal_type ENUM('purchase', 'accumulate') NOT NULL DEFAULT 'accumulate',
     amount_vnd BIGINT UNSIGNED NOT NULL,
     due_date DATE NOT NULL,
     status ENUM('unpaid', 'paid', 'cancelled')
@@ -193,6 +197,38 @@ CREATE TABLE IF NOT EXISTS saving_goal_daily_progress (
 
 
 -- 10. Thêm các danh mục ban đầu
+CREATE TABLE IF NOT EXISTS notification_events (
+    event_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id INT UNSIGNED NOT NULL,
+    event_key VARCHAR(255) NOT NULL,
+    event_type VARCHAR(40) NOT NULL,
+    entity_id BIGINT UNSIGNED NOT NULL,
+    title VARCHAR(200) NOT NULL,
+    body VARCHAR(1000) NOT NULL,
+    payload JSON NULL,
+    tone ENUM('low', 'medium', 'high') NOT NULL DEFAULT 'low',
+    action_state ENUM('pending', 'accepted', 'dismissed', 'read')
+        NOT NULL DEFAULT 'pending',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at DATETIME NULL,
+    UNIQUE KEY uq_notification_user_event (user_id, event_key),
+    INDEX idx_notification_user_state_created (user_id, action_state, created_at),
+    CONSTRAINT fk_notification_events_user FOREIGN KEY (user_id)
+        REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS category_threshold_prompts (
+    user_id INT UNSIGNED NOT NULL,
+    category_id INT UNSIGNED NOT NULL,
+    budget_month DATE NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, category_id, budget_month),
+    CONSTRAINT fk_category_threshold_prompt_user
+        FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+    CONSTRAINT fk_category_threshold_prompt_category
+        FOREIGN KEY (category_id) REFERENCES categories(category_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 INSERT IGNORE INTO categories (name, type) VALUES
     ('Ăn uống', 'expense'),
     ('Cà phê', 'expense'),

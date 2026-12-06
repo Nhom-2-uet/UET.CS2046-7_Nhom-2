@@ -114,6 +114,43 @@ def save_category_budget(
         return row
 
 
+def apply_category_rebalance(
+    user_id: int,
+    budget_month: date,
+    allocations: list[dict[str, int]],
+) -> None:
+    """Apply a confirmed category reallocation atomically, preserving spent floors."""
+    _check_positive(user_id, "user_id")
+    _check_month(budget_month)
+    if not allocations:
+        raise ValueError("Không có hạn mức nào cần điều chỉnh.")
+    with open_cursor() as cursor:
+        monthly_budget = _lock_user_and_get_monthly_budget(cursor, user_id)
+        cursor.execute(
+            """SELECT category_id, limit_vnd FROM category_budgets
+               WHERE user_id = %s AND budget_month = %s FOR UPDATE""",
+            (user_id, budget_month),
+        )
+        current = {int(row["category_id"]): int(row["limit_vnd"]) for row in cursor.fetchall()}
+        proposed = dict(current)
+        for item in allocations:
+            category_id = int(item["category_id"])
+            new_limit = int(item["limit_vnd"])
+            if category_id not in current or new_limit < 0:
+                raise ValueError("Đề xuất chứa hạn mức danh mục không hợp lệ.")
+            proposed[category_id] = new_limit
+        if sum(proposed.values()) > monthly_budget:
+            raise ValueError("Tổng hạn mức mới vượt ngân sách tháng.")
+        for category_id, new_limit in proposed.items():
+            if new_limit != current[category_id]:
+                cursor.execute(
+                    """UPDATE category_budgets SET limit_vnd = %s,
+                       updated_at = CURRENT_TIMESTAMP
+                       WHERE user_id = %s AND category_id = %s AND budget_month = %s""",
+                    (new_limit, user_id, category_id, budget_month),
+                )
+
+
 def save_ai_budget_plan(
     user_id: int,
     budget_month: date,
@@ -122,6 +159,7 @@ def save_ai_budget_plan(
     income_is_recurring: bool,
     payday: int | None,
     allocations: list[dict[str, Any]],
+    monthly_budget_percent: int = 70,
 ) -> dict[str, Any]:
     """Atomically save the confirmed monthly budget profile and category limits."""
     _check_positive(user_id, "user_id")
@@ -135,7 +173,13 @@ def save_ai_budget_plan(
         not isinstance(payday, int) or isinstance(payday, bool) or not 1 <= payday <= 31
     ):
         raise ValueError("Ngày nhận lương phải nằm trong khoảng 1 đến 31.")
-    spending_cap = monthly_net_income_vnd * 80 // 100
+    if (
+        not isinstance(monthly_budget_percent, int)
+        or isinstance(monthly_budget_percent, bool)
+        or not 0 <= monthly_budget_percent <= 100
+    ):
+        raise ValueError("Tỷ lệ ngân sách tháng phải nằm trong khoảng 0 đến 100%.")
+    spending_cap = monthly_net_income_vnd * monthly_budget_percent // 100
     if spending_cap <= 0:
         raise ValueError("Thu nhập quá nhỏ để tạo hạn mức ngân sách.")
 
@@ -159,7 +203,7 @@ def save_ai_budget_plan(
         raise ValueError("Cần ít nhất một hạn mức dương để lưu kế hoạch.")
     if total_allocated > spending_cap:
         raise ValueError(
-            f"Tổng hạn mức {total_allocated:,} đ vượt trần 80% thu nhập "
+            f"Tổng hạn mức {total_allocated:,} đ vượt trần {monthly_budget_percent}% thu nhập "
             f"({spending_cap:,} đ)."
         )
 
@@ -199,17 +243,18 @@ def save_ai_budget_plan(
             INSERT INTO budget_settings (
                 user_id, monthly_budget_vnd, weekday_daily_limit_vnd,
                 weekend_daily_limit_vnd, payday, monthly_net_income_vnd,
-                lifestyle_description, income_is_recurring
-            ) VALUES (%s, %s, 0, 0, %s, %s, %s, %s)
+                lifestyle_description, income_is_recurring, monthly_budget_percent
+            ) VALUES (%s, %s, 0, 0, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 monthly_budget_vnd = VALUES(monthly_budget_vnd),
                 payday = VALUES(payday),
                 monthly_net_income_vnd = VALUES(monthly_net_income_vnd),
                 lifestyle_description = VALUES(lifestyle_description),
-                income_is_recurring = VALUES(income_is_recurring)
+                income_is_recurring = VALUES(income_is_recurring),
+                monthly_budget_percent = VALUES(monthly_budget_percent)
             """,
             (user_id, spending_cap, payday, monthly_net_income_vnd,
-             lifestyle_description.strip(), income_is_recurring),
+             lifestyle_description.strip(), income_is_recurring, monthly_budget_percent),
         )
         cursor.execute(
             "DELETE FROM category_budgets WHERE user_id = %s AND budget_month = %s",

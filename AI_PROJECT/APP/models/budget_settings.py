@@ -16,6 +16,9 @@ class BudgetSettings:
     monthly_net_income_vnd: int | None = None
     lifestyle_description: str | None = None
     income_is_recurring: bool = False
+    current_reserve_vnd: int = 0
+    wallet_deduction_vnd: int = 0
+    monthly_budget_percent: int = 70
 
     def __post_init__(self) -> None:
         if not 0 <= self.reserve_rate <= 1:

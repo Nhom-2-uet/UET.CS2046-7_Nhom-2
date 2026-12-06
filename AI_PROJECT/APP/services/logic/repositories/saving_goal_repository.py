@@ -19,7 +19,7 @@ from services.logic.repositories._db import open_cursor as _open_cursor
 # ---- (2. DATABASE COLUMNS) ----
 GOAL_COLUMNS = """
     SELECT
-        goal_id, user_id, name, target_amount_vnd, deadline,
+        goal_id, user_id, name, goal_type, target_amount_vnd, deadline,
         status, created_at, progress_vnd, buffer_vnd
     FROM saving_goals
 """
@@ -45,6 +45,7 @@ def _row_to_goal(row: dict[str, Any]) -> SavingGoal:
         goal_id=row["goal_id"],
         user_id=row["user_id"],
         name=row["name"],
+        goal_type=row.get("goal_type", "accumulate"),
         target_amount_vnd=row["target_amount_vnd"],
         deadline=row["deadline"],
         status=row["status"],
@@ -121,6 +122,7 @@ def create_saving_goal(
     name: str,
     target_amount_vnd: int,
     deadline: date,
+    goal_type: str = "accumulate",
 ) -> SavingGoal:
     """Tạo mục tiêu mới, ban đầu tiến độ và quỹ đệm đều bằng 0."""
     _check_positive(user_id, "user_id")
@@ -130,6 +132,8 @@ def create_saving_goal(
         raise ValueError("Tên mục tiêu không được để trống.")
     if not isinstance(deadline, date):
         raise ValueError("deadline phải là ngày hợp lệ.")
+    if goal_type not in {"purchase", "accumulate"}:
+        raise ValueError("Loại mục tiêu không hợp lệ.")
 
     with _open_cursor() as cursor:
         # Mỗi người dùng chỉ được có một mục tiêu đang chạy tại một thời điểm.
@@ -137,12 +141,12 @@ def create_saving_goal(
         cursor.execute(
             """
             INSERT INTO saving_goals (
-                user_id, name, target_amount_vnd, deadline,
+                user_id, name, goal_type, target_amount_vnd, deadline,
                 status, progress_vnd, buffer_vnd
             )
-            VALUES (%s, %s, %s, %s, 'active', 0, 0)
+            VALUES (%s, %s, %s, %s, %s, 'active', 0, 0)
             """,
-            (user_id, name.strip(), target_amount_vnd, deadline),
+            (user_id, name.strip(), goal_type, target_amount_vnd, deadline),
         )
         goal_id = cursor.lastrowid
         cursor.execute(
@@ -286,19 +290,15 @@ def set_saving_goal_status(
 def complete_saving_goal(
     user_id: int,
     goal_id: int,
-    bank_balance_vnd: int,
-    today: date | None = None,
+    deduct_from_wallet: bool = False,
 ) -> SavingGoal | None:
-    """Complete an expired active goal when bank balance exceeds its target."""
+    """Finish an active goal and optionally debit a purchase from savings funds."""
     _check_positive(user_id, "user_id")
     _check_positive(goal_id, "goal_id")
-    if not isinstance(bank_balance_vnd, int) or isinstance(bank_balance_vnd, bool):
-        raise ValueError("bank_balance_vnd phải là số nguyên.")
-    current_date = today or date.today()
     with _open_cursor() as cursor:
         cursor.execute(
             """
-            SELECT status, target_amount_vnd, deadline
+            SELECT status, target_amount_vnd, goal_type
             FROM saving_goals
             WHERE goal_id = %s AND user_id = %s
             FOR UPDATE
@@ -310,12 +310,62 @@ def complete_saving_goal(
             return None
         if current["status"] != "active":
             raise ValueError("Chỉ có thể hoàn thành mục tiêu đang thực hiện.")
-        if current["deadline"] > current_date:
-            raise ValueError("Chỉ có thể hoàn thành mục tiêu khi đã đến hạn.")
-        if bank_balance_vnd <= current["target_amount_vnd"]:
-            raise ValueError("Số dư ngân hàng chưa lớn hơn số tiền mục tiêu.")
+        if deduct_from_wallet and current["goal_type"] != "purchase":
+            raise ValueError("Mục tiêu tích lũy không trừ tiền khỏi ví.")
         cursor.execute(
-            "UPDATE saving_goals SET status = 'finished' WHERE goal_id = %s AND user_id = %s",
+            """
+            SELECT monthly_budget_vnd, monthly_net_income_vnd,
+                   current_reserve_vnd, wallet_deduction_vnd
+            FROM budget_settings WHERE user_id = %s FOR UPDATE
+            """,
+            (user_id,),
+        )
+        settings = cursor.fetchone()
+        if settings is None:
+            raise ValueError("Chưa thiết lập số dư ví.")
+        today = date.today()
+        month_start = today.replace(day=1)
+        if today.month == 12:
+            next_month = date(today.year + 1, 1, 1)
+        else:
+            next_month = date(today.year, today.month + 1, 1)
+        month_end = date.fromordinal(next_month.toordinal() - 1)
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(amount_vnd), 0) AS monthly_spending_vnd
+            FROM transactions
+            WHERE user_id = %s AND transaction_type = 'expense'
+              AND transaction_date >= %s AND transaction_date <= %s
+            """,
+            (user_id, month_start, month_end),
+        )
+        spending = cursor.fetchone()
+        available = max(
+            0,
+            int(settings["current_reserve_vnd"] or 0)
+            + int(settings["monthly_net_income_vnd"] or 0)
+            - int(settings["wallet_deduction_vnd"] or 0)
+            - int(spending["monthly_spending_vnd"] or 0)
+            - int(settings["monthly_budget_vnd"] or 0),
+        )
+        if available < int(current["target_amount_vnd"]):
+            raise ValueError("Tiền dành cho tiết kiệm chưa đủ số tiền mục tiêu.")
+        if deduct_from_wallet:
+            cursor.execute(
+                """
+                UPDATE budget_settings
+                SET wallet_deduction_vnd = wallet_deduction_vnd + %s
+                WHERE user_id = %s
+                """,
+                (int(current["target_amount_vnd"]), user_id),
+            )
+        cursor.execute(
+            """
+            UPDATE saving_goals
+            SET status = 'finished',
+                progress_vnd = GREATEST(progress_vnd, target_amount_vnd)
+            WHERE goal_id = %s AND user_id = %s
+            """,
             (goal_id, user_id),
         )
         cursor.execute(

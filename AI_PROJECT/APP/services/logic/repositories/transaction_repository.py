@@ -356,6 +356,8 @@ def get_transactions_for_logic(
 
     query = """
         SELECT
+            t.transaction_id AS transaction_id,
+            t.category_id AS category_id,
             t.amount_vnd AS amount,
             t.transaction_type AS type,
             c.name AS category,
@@ -384,6 +386,8 @@ def get_transactions_for_logic(
 
     return [
         {
+            "transaction_id": row["transaction_id"],
+            "category_id": row["category_id"],
             "amount": row["amount"],
             "type": row["type"],
             "category": row["category"],

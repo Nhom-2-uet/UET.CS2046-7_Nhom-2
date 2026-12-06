@@ -71,6 +71,25 @@ def _looks_like_budget_adjustment(text: str) -> bool:
     return any(phrase in normalized for phrase in action_phrases)
 
 
+def _apply_budget_instruction(
+    instruction: str,
+    monthly_net_income_vnd: int,
+    allocations: list[dict],
+    clarification_answer: str | None = None,
+    monthly_budget_percent: int = 70,
+) -> dict:
+    """Send every natural-language budget adjustment through one shared path."""
+    payload = {
+        "instruction": instruction.strip(),
+        "monthly_net_income_vnd": int(monthly_net_income_vnd),
+        "allocations": allocations,
+        "monthly_budget_percent": int(monthly_budget_percent),
+    }
+    if clarification_answer:
+        payload["clarification_answer"] = clarification_answer.strip()
+    return request("budget.plan.adjust", payload)
+
+
 def _render_ai_budget_planner() -> None:
     """Collect a monthly income profile, generate an editable AI plan, and save on confirmation."""
     user_id = get_user_id()
@@ -81,6 +100,13 @@ def _render_ai_budget_planner() -> None:
         st.session_state["ai_budget_plan_version"] = 2
     profile_key = f"ai_budget_saved_profile:{widget_scope}"
     error_key = f"ai_budget_profile_load_error:{widget_scope}"
+    profile_version_key = f"ai_budget_profile_version:{widget_scope}"
+    if st.session_state.get(profile_version_key) != 1:
+        st.session_state.pop(profile_key, None)
+        st.session_state.pop(error_key, None)
+        st.session_state.pop(f"ai_plan_monthly_income:{widget_scope}", None)
+        st.session_state.pop(f"ai_plan_budget_percent:{widget_scope}", None)
+        st.session_state[profile_version_key] = 1
     revision_key = f"ai_budget_plan_revision:{widget_scope}"
     if st.session_state.get("ai_budget_plan_user_id") != user_id:
         st.session_state.pop("ai_budget_plan", None)
@@ -98,18 +124,20 @@ def _render_ai_budget_planner() -> None:
             settings = request("budget.get")
             st.session_state[profile_key] = {
                 "income": int(getattr(settings, "monthly_net_income_vnd", None) or 0),
+                "budget_percent": int(getattr(settings, "monthly_budget_percent", 70)),
                 "lifestyle": getattr(settings, "lifestyle_description", None) or "",
                 "payday": getattr(settings, "payday", None),
                 "recurring": bool(getattr(settings, "income_is_recurring", False)),
             }
         except Exception as error:
             st.session_state[profile_key] = {
-                "income": 0, "lifestyle": "", "payday": None, "recurring": False,
+                "income": 0, "budget_percent": 70, "lifestyle": "", "payday": None, "recurring": False,
             }
             st.session_state[error_key] = str(error)
 
     saved_profile = st.session_state[profile_key]
     existing_income = saved_profile["income"]
+    existing_budget_percent = int(saved_profile.get("budget_percent", 70))
     existing_lifestyle = saved_profile["lifestyle"]
     if _looks_like_budget_adjustment(existing_lifestyle):
         existing_lifestyle = ""
@@ -143,8 +171,6 @@ def _render_ai_budget_planner() -> None:
         legacy_lifestyle_key = f"ai_plan_lifestyle:{widget_scope}"
         if lifestyle_key not in st.session_state and legacy_lifestyle_key in st.session_state:
             st.session_state[lifestyle_key] = st.session_state[legacy_lifestyle_key]
-        existing_plan = st.session_state.get("ai_budget_plan")
-        existing_plan_profile = st.session_state.get("ai_budget_plan_profile") or {}
         with st.form(f"ai_budget_planner_form:{widget_scope}"):
             income = st.number_input(
                 "Thu nhập thực nhận mỗi tháng (VND)",
@@ -152,6 +178,15 @@ def _render_ai_budget_planner() -> None:
                 step=100_000,
                 value=existing_income,
                 key=f"ai_plan_monthly_income:{widget_scope}",
+            )
+            budget_percent = st.number_input(
+                "Tỷ lệ thu nhập dành cho ngân sách tháng (%)",
+                min_value=0,
+                max_value=100,
+                step=1,
+                value=existing_budget_percent,
+                key=f"ai_plan_budget_percent:{widget_scope}",
+                help="Mặc định 70%. Chỉ phần này được chia cho hạn mức danh mục; tiền dự trữ trong ví không bị tính vào.",
             )
             payday_options = [None, *range(1, 32)]
             payday = st.selectbox(
@@ -176,73 +211,163 @@ def _render_ai_budget_planner() -> None:
                 height=100,
             )
             st.caption(
-                "Dùng ô này để mô tả thói quen. Sau khi có đề xuất, nhập lệnh như "
-                "Đặt hạn mức Cà phê thành 700.000 đồng vào ô chỉnh hạn mức bên dưới. "
-                "Nếu bản nháp đã có, câu lệnh đặt/tăng/giảm nhập tại đây cũng áp dụng vào bản nháp."
+                "Dùng ô này để mô tả lối sống hoặc yêu cầu phân bổ. Khi đã có bản nháp, "
+                "nội dung được xử lý bằng cùng logic với ô chỉnh hạn mức bên dưới."
             )
             submitted = st.form_submit_button(
                 "Tạo đề xuất phân bổ", type="primary", use_container_width=True
             )
 
         if submitted:
-            if existing_plan and existing_plan_profile and _looks_like_budget_adjustment(lifestyle):
+            if income <= 1:
+                st.error("Nhập thu nhập tháng lớn hơn 1 VND để tạo đề xuất.")
+            else:
                 try:
+                    current_plan = st.session_state.get("ai_budget_plan")
+                    current_profile = st.session_state.get("ai_budget_plan_profile") or {}
                     plan_revision = int(st.session_state.get(revision_key, 0))
                     current_allocations = []
-                    for index, item in enumerate(existing_plan.get("allocations", [])):
-                        amount_key = f"ai_plan_limit:{widget_scope}:{plan_revision}:{index}:{item['category']}"
-                        current_allocations.append({
-                            "category": item["category"],
-                            "amount_vnd": int(st.session_state.get(amount_key, item["amount_vnd"])),
-                        })
-                    with st.spinner("AI đang áp dụng yêu cầu lên bản đề xuất hiện tại..."):
-                        adjusted_plan = request(
-                            "budget.plan.adjust",
-                            {
-                                "instruction": lifestyle.strip(),
-                                "monthly_net_income_vnd": int(existing_plan_profile["income"]),
-                                "allocations": current_allocations,
-                            },
-                        )
-                    if adjusted_plan.get("clarification"):
-                        st.info(adjusted_plan["clarification"])
-                    else:
-                        st.session_state["ai_budget_plan"] = adjusted_plan
-                        if _looks_like_budget_adjustment(existing_plan_profile.get("lifestyle", "")):
-                            saved_lifestyle = saved_profile.get("lifestyle", "")
-                            existing_plan_profile["lifestyle"] = (
-                                "" if _looks_like_budget_adjustment(saved_lifestyle)
-                                else saved_lifestyle
+                    if current_plan and current_profile:
+                        for index, item in enumerate(current_plan.get("allocations", [])):
+                            amount_key = (
+                                f"ai_plan_limit:{widget_scope}:{plan_revision}:"
+                                f"{index}:{item['category']}"
                             )
-                        st.session_state["ai_budget_plan_profile"] = existing_plan_profile
-                        st.session_state[revision_key] = plan_revision + 1
-                        st.session_state[lifestyle_revision_key] = lifestyle_revision + 1
-                        st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = adjusted_plan["adjustment_summary"]
-                        st.rerun()
-                except Exception as error:
-                    st.error(f"Không áp dụng được yêu cầu: {error}")
-            else:
-                st.session_state["ai_budget_plan"] = None
-                st.session_state["ai_budget_plan_profile"] = None
-                if income <= 1:
-                    st.error("Nhập thu nhập tháng lớn hơn 1 VND để tạo đề xuất.")
-                else:
-                    try:
+                            current_allocations.append({
+                                "category": item["category"],
+                                "amount_vnd": int(st.session_state.get(
+                                    amount_key, item["amount_vnd"]
+                                )),
+                            })
+                        with st.spinner("AI đang áp dụng yêu cầu lên bản đề xuất hiện tại..."):
+                            new_plan = _apply_budget_instruction(
+                                lifestyle,
+                                current_profile["income"],
+                                current_allocations,
+                                monthly_budget_percent=int(budget_percent),
+                            )
+                    elif _looks_like_budget_adjustment(lifestyle):
+                        new_plan = {"invalid_instruction": True}
+                    else:
                         with st.spinner("AI đang đề xuất hạn mức theo thông tin của bạn..."):
-                            st.session_state["ai_budget_plan"] = request(
+                            new_plan = request(
                                 "budget.plan.generate",
                                 {
                                     "monthly_net_income_vnd": int(income),
                                     "lifestyle_description": lifestyle.strip(),
                                     "fixed_monthly_expenses": [],
+                                    "monthly_budget_percent": int(budget_percent),
                                 },
                             )
-                        st.session_state["ai_budget_plan_profile"] = {
-                            "income": int(income),
+                    if new_plan.get("invalid_instruction"):
+                        st.info("Thông tin bạn nhập chưa rõ ràng. Vui lòng nhập lại.")
+                    elif new_plan.get("clarification"):
+                        st.session_state[f"ai_budget_lifestyle_pending:{widget_scope}"] = {
+                            "lifestyle": lifestyle.strip(),
+                            "income": int(current_profile.get("income", income)),
+                            "budget_percent": int(budget_percent),
                             "payday": payday,
                             "recurring": recurring,
+                            "mode": "adjust" if current_plan and current_profile else "generate",
+                            "allocations": current_allocations,
+                        }
+                        st.session_state[f"ai_budget_lifestyle_clarification:{widget_scope}"] = (
+                            new_plan["clarification"]
+                        )
+                        st.info(new_plan["clarification"])
+                    else:
+                        st.session_state.pop(f"ai_budget_lifestyle_pending:{widget_scope}", None)
+                        st.session_state.pop(f"ai_budget_lifestyle_clarification:{widget_scope}", None)
+                        st.session_state["ai_budget_plan"] = new_plan
+                        st.session_state["ai_budget_plan_profile"] = {
+                            "income": int(current_profile.get("income", income)),
+                            "budget_percent": int(budget_percent),
+                            "payday": current_profile.get("payday", payday),
+                            "recurring": current_profile.get("recurring", recurring),
                             "lifestyle": lifestyle.strip(),
                         }
+                        st.session_state[revision_key] = int(
+                            st.session_state.get(revision_key, 0)
+                        ) + 1
+                        st.session_state[lifestyle_revision_key] = lifestyle_revision + 1
+                        st.session_state[
+                            f"ai_plan_lifestyle:{widget_scope}:{lifestyle_revision + 1}"
+                        ] = lifestyle.strip()
+                        st.session_state[f"ai_budget_adjustment_message:{widget_scope}"] = (
+                            new_plan.get("adjustment_summary", "Đã tạo đề xuất ngân sách mới.")
+                        )
+                        st.rerun()
+                except Exception as error:
+                    st.error(f"Không tạo được đề xuất ngân sách: {error}")
+
+        lifestyle_pending_key = f"ai_budget_lifestyle_pending:{widget_scope}"
+        lifestyle_clarification_key = f"ai_budget_lifestyle_clarification:{widget_scope}"
+        lifestyle_pending = st.session_state.get(lifestyle_pending_key)
+        lifestyle_clarification = st.session_state.get(lifestyle_clarification_key)
+        if lifestyle_pending and lifestyle_clarification:
+            st.info(lifestyle_clarification)
+            with st.form(f"ai_budget_lifestyle_clarification_form:{widget_scope}"):
+                lifestyle_clarification_answer = st.text_input(
+                    "Trả lời để AI hoàn tất yêu cầu",
+                    key=f"ai_budget_lifestyle_clarification_answer:{widget_scope}",
+                    placeholder="Ví dụ: Đặt thành 120.000đ; hoặc: Mục Cà phê.",
+                )
+                lifestyle_clarification_submitted = st.form_submit_button(
+                    "Gửi câu trả lời", use_container_width=True
+                )
+            if lifestyle_clarification_submitted:
+                if not lifestyle_clarification_answer.strip():
+                    st.warning("Nhập tên danh mục bạn muốn bỏ qua.")
+                else:
+                    try:
+                        if lifestyle_pending.get("mode") == "adjust":
+                            clarified_description = lifestyle_pending["lifestyle"]
+                            clarified_plan = _apply_budget_instruction(
+                                lifestyle_pending["lifestyle"],
+                                lifestyle_pending["income"],
+                                lifestyle_pending["allocations"],
+                                lifestyle_clarification_answer,
+                                monthly_budget_percent=int(lifestyle_pending.get("budget_percent", 70)),
+                            )
+                        else:
+                            clarified_description = (
+                                f"{lifestyle_pending['lifestyle']}\n"
+                                f"Người dùng làm rõ: {lifestyle_clarification_answer.strip()}"
+                            )
+                            clarified_plan = request(
+                                "budget.plan.generate",
+                                {
+                                    "monthly_net_income_vnd": lifestyle_pending["income"],
+                                    "lifestyle_description": clarified_description,
+                                    "fixed_monthly_expenses": [],
+                                    "monthly_budget_percent": int(lifestyle_pending.get("budget_percent", 70)),
+                                },
+                            )
+                        if clarified_plan.get("clarification"):
+                            st.session_state[lifestyle_clarification_key] = (
+                                clarified_plan["clarification"]
+                            )
+                            st.rerun()
+                        st.session_state.pop(lifestyle_pending_key, None)
+                        st.session_state.pop(lifestyle_clarification_key, None)
+                        st.session_state["ai_budget_plan"] = clarified_plan
+                        st.session_state["ai_budget_plan_profile"] = {
+                            **lifestyle_pending,
+                            "lifestyle": clarified_description,
+                        }
+                        st.session_state[revision_key] = int(
+                            st.session_state.get(revision_key, 0)
+                        ) + 1
+                        st.session_state[lifestyle_revision_key] = lifestyle_revision + 1
+                        st.session_state[
+                            f"ai_plan_lifestyle:{widget_scope}:{lifestyle_revision + 1}"
+                        ] = clarified_description
+                        st.session_state[
+                            f"ai_budget_adjustment_message:{widget_scope}"
+                        ] = clarified_plan.get(
+                            "adjustment_summary", "Đã tạo đề xuất ngân sách mới."
+                        )
+                        st.rerun()
                     except Exception as error:
                         st.error(f"Không tạo được đề xuất ngân sách: {error}")
 
@@ -250,9 +375,9 @@ def _render_ai_budget_planner() -> None:
         profile = st.session_state.get("ai_budget_plan_profile") or {}
         if plan and profile:
             st.markdown("**Bản đề xuất — kiểm tra và chỉnh hạn mức trước khi lưu**")
-            st.caption(plan.get("explanation", ""))
+            st.caption(plan.get("explanation") or plan.get("adjustment_summary", ""))
             cap_col, save_col = st.columns(2)
-            cap_col.metric("Trần chi tiêu (80%)", format_vnd(plan["spending_cap_vnd"]))
+            cap_col.metric(f"Trần chi tiêu ({int(profile.get('budget_percent', 70))}%)", format_vnd(plan["spending_cap_vnd"]))
             edited_allocations = []
             revision = int(st.session_state.get(revision_key, 0))
             for index, item in enumerate(plan.get("allocations", [])):
@@ -292,13 +417,11 @@ def _render_ai_budget_planner() -> None:
                     st.warning("Nhập yêu cầu điều chỉnh trước.")
                 else:
                     try:
-                        adjusted_plan = request(
-                            "budget.plan.adjust",
-                            {
-                                "instruction": instruction.strip(),
-                                "monthly_net_income_vnd": int(profile["income"]),
-                                "allocations": edited_allocations,
-                            },
+                        adjusted_plan = _apply_budget_instruction(
+                            instruction,
+                            profile["income"],
+                            edited_allocations,
+                            monthly_budget_percent=int(profile.get("budget_percent", 70)),
                         )
                         if adjusted_plan.get("clarification"):
                             st.session_state[pending_instruction_key] = instruction.strip()
@@ -337,14 +460,12 @@ def _render_ai_budget_planner() -> None:
                         st.warning("Nhập câu trả lời để tiếp tục.")
                     else:
                         try:
-                            adjusted_plan = request(
-                                "budget.plan.adjust",
-                                {
-                                    "instruction": pending_instruction,
-                                    "clarification_answer": clarification_answer.strip(),
-                                    "monthly_net_income_vnd": int(profile["income"]),
-                                    "allocations": edited_allocations,
-                                },
+                            adjusted_plan = _apply_budget_instruction(
+                                pending_instruction,
+                                profile["income"],
+                                edited_allocations,
+                                clarification_answer,
+                                monthly_budget_percent=int(profile.get("budget_percent", 70)),
                             )
                             if adjusted_plan.get("clarification"):
                                 st.session_state[clarification_key] = adjusted_plan["clarification"]
@@ -375,7 +496,7 @@ def _render_ai_budget_planner() -> None:
                 type="primary", use_container_width=True,
             ):
                 if allocated > int(plan["spending_cap_vnd"]):
-                    st.error("Tổng hạn mức vượt trần 80% thu nhập. Hãy giảm một hoặc nhiều mục.")
+                    st.error(f"Tổng hạn mức vượt trần {int(profile.get('budget_percent', 70))}% thu nhập. Hãy giảm một hoặc nhiều mục.")
                 else:
                     try:
                         result = request(
@@ -383,6 +504,7 @@ def _render_ai_budget_planner() -> None:
                             {
                                 "budget_month": selected_month,
                                 "monthly_net_income_vnd": int(profile["income"]),
+                                "monthly_budget_percent": int(profile.get("budget_percent", 70)),
                                 "lifestyle_description": profile["lifestyle"],
                                 "income_is_recurring": profile["recurring"],
                                 "payday": profile["payday"],
@@ -393,6 +515,7 @@ def _render_ai_budget_planner() -> None:
                         st.session_state["ai_budget_plan_profile"] = None
                         st.session_state[profile_key] = {
                             "income": int(profile["income"]),
+                            "budget_percent": int(profile.get("budget_percent", 70)),
                             "payday": profile["payday"],
                             "recurring": profile["recurring"],
                             "lifestyle": profile["lifestyle"],

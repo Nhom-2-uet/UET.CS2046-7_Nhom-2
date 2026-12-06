@@ -93,25 +93,43 @@ def _status_presentation(status: str) -> tuple[str, str, str]:
 
 def _render_settings(settings: Any) -> None:
     """Render existing monthly and daily limit settings without changing payloads."""
-    current_monthly = _amount(getattr(settings, "monthly_budget_vnd", 0)) or 0
+    current_reserve = _amount(getattr(settings, "current_reserve_vnd", 0)) or 0
+    current_income = _amount(getattr(settings, "monthly_net_income_vnd", 0)) or 0
+    current_budget_percent = _amount(getattr(settings, "monthly_budget_percent", 70))
+    if current_budget_percent is None:
+        current_budget_percent = 70
     current_weekday = _amount(getattr(settings, "weekday_daily_limit_vnd", 0)) or 0
     current_weekend = _amount(getattr(settings, "weekend_daily_limit_vnd", 0)) or 0
     current_payday = getattr(settings, "payday", None)
 
     with st.expander(
-        "Thiết lập ngân sách",
+        "Thiết lập tiền hiện có",
         expanded=st.session_state.get("budget_settings_open", False),
     ):
-        st.caption(
-            "Các thiết lập hiện được backend hỗ trợ: ngân sách tháng, hạn mức ngày thường/cuối tuần và ngày nhận tiền."
-        )
+        st.caption("Tiền dự trữ là số dư bạn đang có. Ngân sách tháng chỉ được trích từ thu nhập hàng tháng theo tỷ lệ bạn chọn (mặc định 70%).")
         with st.form("monthly_budget_settings_form"):
-            monthly_budget = st.number_input(
-                "Ngân sách tháng (VND · 0 = chưa đặt)",
+            reserve = st.number_input(
+                "Dự trữ tiền hiện có (VND)",
                 min_value=0,
                 step=100_000,
-                value=current_monthly,
+                value=current_reserve,
             )
+            income = st.number_input(
+                "Thu nhập hàng tháng (VND)",
+                min_value=0,
+                step=100_000,
+                value=current_income,
+            )
+            budget_percent = st.number_input(
+                "Tỷ lệ thu nhập dùng làm ngân sách tháng (%)",
+                min_value=0,
+                max_value=100,
+                step=1,
+                value=current_budget_percent,
+                help="Ngân sách tháng = thu nhập hàng tháng × tỷ lệ này. Tiền dự trữ không được cộng vào ngân sách tháng.",
+            )
+            st.caption(f"Ngân sách tháng dự kiến: {format_vnd(int(income * budget_percent / 100))}")
+            st.caption(f"Tổng tiền trước khi trừ các giao dịch: {format_vnd(int(reserve + income))}")
             weekday_limit = st.number_input(
                 "Hạn mức ngày thường (VND · 0 = không giới hạn)",
                 min_value=0,
@@ -138,7 +156,7 @@ def _render_settings(settings: Any) -> None:
             )
 
         if submitted:
-            values = (monthly_budget, weekday_limit, weekend_limit)
+            values = (reserve, income, weekday_limit, weekend_limit)
             if any(value < 0 for value in values):
                 render_error_state("Các hạn mức phải là số tiền không âm.")
             else:
@@ -147,14 +165,16 @@ def _render_settings(settings: Any) -> None:
                         request(
                             "budget.save",
                             {
-                                "monthly_budget_vnd": int(monthly_budget),
+                                "current_reserve_vnd": int(reserve),
+                                "monthly_net_income_vnd": int(income),
+                                "monthly_budget_percent": int(budget_percent),
                                 "weekday_daily_limit_vnd": int(weekday_limit),
                                 "weekend_daily_limit_vnd": int(weekend_limit),
                                 "payday": int(payday) if payday is not None else None,
                             },
                         )
                     st.session_state["budget_settings_open"] = False
-                    st.success("Đã lưu thiết lập ngân sách.")
+                    st.success("Đã lưu dự trữ và thu nhập hàng tháng.")
                     st.rerun()
                 except Exception as error:
                     render_error_state(f"Không thể lưu ngân sách: {error}")
@@ -588,6 +608,15 @@ def render_budget() -> None:
                 f'<span class="budget-status {status_class}">{status_label}</span>',
                 unsafe_allow_html=True,
             )
+            reserve = _amount(getattr(settings, "current_reserve_vnd", 0)) or 0
+            income = _amount(getattr(settings, "monthly_net_income_vnd", 0)) or 0
+            wallet_total = max(
+                0,
+                reserve + income
+                - (_amount(getattr(settings, "wallet_deduction_vnd", 0)) or 0)
+                - monthly_spending,
+            )
+            savings_available = max(0, wallet_total - (configured_budget or 0))
             metrics = st.columns(3)
             metrics[0].metric(
                 "Ngân sách tháng",
@@ -606,6 +635,19 @@ def render_budget() -> None:
                 format_vnd(remaining)
                 if remaining is not None and "transactions" not in errors
                 else "—",
+            )
+            extra_metrics = st.columns(2)
+            extra_metrics[0].metric(
+                "Tổng tiền trong ví",
+                format_vnd(wallet_total) if "transactions" not in errors else "—",
+            )
+            extra_metrics[1].metric(
+                "Tiền dành cho tiết kiệm",
+                format_vnd(savings_available) if "transactions" not in errors else "—",
+            )
+            st.caption(
+                "Tiền tiết kiệm khả dụng = tổng tiền trong ví − ngân sách tháng; "
+                "không hiển thị số âm."
             )
             if configured_budget is not None and "transactions" not in errors:
                 progress = min(max(usage or 0, 0), 1)
@@ -752,9 +794,9 @@ def render_budget() -> None:
                         f'<div class="budget-category-heading"><span class="budget-category-icon">{_category_icon(name)}</span><span>{escape(name)}</span></div>',
                         unsafe_allow_html=True,
                     )
-                    if limit is None:
+                    if limit is None or limit <= 0 or evaluation is None:
                         st.metric("Đã chi", format_vnd(spent))
-                        st.caption("Chưa thiết lập hạn mức")
+                        st.caption("Chưa thiết lập hạn mức hợp lệ")
                         st.progress(0.0, text="Chưa có hạn mức để tính tiến độ")
                     else:
                         amount_col, limit_col = st.columns(2)

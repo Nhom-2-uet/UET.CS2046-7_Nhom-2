@@ -96,12 +96,14 @@ def _render_summary_card(icon: str, label: str, value: str, footnote: str) -> No
         )
 
 
-def _render_goal_card(goal: Any) -> None:
+def _render_goal_card(goal: Any, available_savings_vnd: int | None = None) -> None:
     name = str(_field(goal, "name", "Mục tiêu"))
     status = str(_field(goal, "status", "unknown"))
     status_label = GOAL_STATUS_LABELS.get(status, "Chưa xác định")
     target = max(0, _amount(_field(goal, "target_amount_vnd")))
     progress = _amount(_field(goal, "progress_vnd"))
+    if status == "active" and available_savings_vnd is not None:
+        progress = available_savings_vnd
     progress_metrics = SavingService.goal_progress_metrics(target, progress)
     remaining = progress_metrics["remaining_vnd"]
     ratio = progress_metrics["progress_ratio"]
@@ -128,20 +130,56 @@ def _render_goal_card(goal: Any) -> None:
         if status == "finished":
             st.caption("Mục tiêu đã được đánh dấu hoàn thành.")
         elif status == "active":
-            eligible = progress_metrics["can_complete"]
+            eligible_balance = (
+                available_savings_vnd
+                if available_savings_vnd is not None
+                else progress
+            )
+            eligible = target > 0 and eligible_balance >= target
+            goal_id = _field(goal, "goal_id")
+            goal_type = _field(goal, "goal_type", "accumulate")
+            confirm_key = f"goal_confirm_purchase_{goal_id}"
             if st.button(
-                "Đánh dấu hoàn thành",
-                key=f"goal_complete_{_field(goal, 'goal_id')}",
+                "Hoàn thành mục tiêu",
+                key=f"goal_complete_{goal_id}",
                 disabled=not eligible,
-                help="Chỉ bật khi tiến độ thực tế đạt số tiền mục tiêu.",
+                help="Chỉ bật khi tiền dành cho tiết kiệm đủ số tiền mục tiêu.",
                 use_container_width=True,
             ):
-                try:
-                    request("goal.complete", {"goal_id": _field(goal, "goal_id")})
-                    st.success("Đã hoàn thành mục tiêu.")
+                if goal_type == "purchase":
+                    st.session_state[confirm_key] = True
                     st.rerun()
-                except Exception as error:
-                    st.error(f"Không thể hoàn thành mục tiêu: {error}")
+                else:
+                    try:
+                        request("goal.complete", {"goal_id": goal_id})
+                        st.success("Đã hoàn thành mục tiêu tích lũy.")
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Không thể hoàn thành mục tiêu: {error}")
+            if goal_type == "purchase" and st.session_state.get(confirm_key):
+                st.warning(
+                    f"Bạn có muốn trừ {format_vnd(target)} khỏi tiền trong ví để hoàn thành mục tiêu này không?"
+                )
+                confirm_col, cancel_col = st.columns(2)
+                if confirm_col.button("Có, trừ tiền khỏi ví", key=f"confirm_debit_{goal_id}", type="primary"):
+                    try:
+                        request("goal.complete", {
+                            "goal_id": goal_id,
+                            "deduct_from_wallet": True,
+                        })
+                        st.session_state.pop(confirm_key, None)
+                        st.success("Đã hoàn thành mục tiêu và trừ tiền khỏi ví.")
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Không thể hoàn thành mục tiêu: {error}")
+                if cancel_col.button("Hoàn thành, giữ tiền trong ví", key=f"keep_wallet_{goal_id}"):
+                    try:
+                        request("goal.complete", {"goal_id": goal_id})
+                        st.session_state.pop(confirm_key, None)
+                        st.success("Đã hoàn thành mục tiêu, tiền vẫn được giữ trong ví.")
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Không thể hoàn thành mục tiêu: {error}")
 
         goal_id = _field(goal, "goal_id")
         history_key = f"goal_history_open_{goal_id}"
@@ -183,6 +221,14 @@ def _render_create_form(active_goals: list[Any]) -> None:
         st.caption("Đặt tên, số tiền và hạn hoàn thành cho kế hoạch của bạn.")
         with st.form("saving_goal_create_form", clear_on_submit=True):
             name = st.text_input("Tên mục tiêu", max_chars=150, placeholder="Ví dụ: Học phí học kỳ tới")
+            goal_type = st.selectbox(
+                "Loại mục tiêu",
+                ["accumulate", "purchase"],
+                format_func=lambda value: (
+                    "Chỉ tích lũy, không tiêu tiền" if value == "accumulate"
+                    else "Mua sắm / đóng học phí (sẽ hỏi trước khi trừ tiền)"
+                ),
+            )
             target = st.number_input("Số tiền mục tiêu (VND)", min_value=1, step=100_000)
             deadline = st.date_input("Hạn hoàn thành")
             create = st.form_submit_button("Tạo mục tiêu", type="primary", use_container_width=True)
@@ -193,7 +239,8 @@ def _render_create_form(active_goals: list[Any]) -> None:
                 try:
                     with st.spinner("Đang tạo mục tiêu..."):
                         request("goal.create", {
-                            "name": name, "target_amount_vnd": int(target), "deadline": deadline
+                            "name": name, "goal_type": goal_type,
+                            "target_amount_vnd": int(target), "deadline": deadline
                         })
                     st.session_state["saving_goals_create_open"] = False
                     st.success("Đã tạo mục tiêu.")
@@ -292,6 +339,35 @@ def render_saving_goals() -> None:
     active_goals = goal_summary["active_goals"]
     total_saved = goal_summary["total_saved_vnd"]
     total_target = goal_summary["total_target_vnd"]
+    available_savings: int | None = None
+    try:
+        money_settings = request("budget.get")
+        if selected_month.month == 12:
+            next_month = date(selected_month.year + 1, 1, 1)
+        else:
+            next_month = date(selected_month.year, selected_month.month + 1, 1)
+        end_of_month = date.fromordinal(next_month.toordinal() - 1)
+        month_transactions = request(
+            "transaction.list",
+            {"start_date": selected_month, "end_date": end_of_month},
+        ) or []
+        monthly_spending = sum(
+            _amount(_field(item, "amount_vnd"))
+            for item in month_transactions
+            if _field(item, "transaction_type") == "expense"
+        )
+        wallet_total = (
+            _amount(_field(money_settings, "current_reserve_vnd"))
+            + _amount(_field(money_settings, "monthly_net_income_vnd"))
+            - _amount(_field(money_settings, "wallet_deduction_vnd"))
+            - monthly_spending
+        )
+        wallet_total = max(0, wallet_total)
+        monthly_budget = _amount(_field(money_settings, "monthly_budget_vnd"))
+        available_savings = max(0, wallet_total - monthly_budget)
+        total_saved = available_savings
+    except Exception as error:
+        st.warning(f"Không tải được tiền dành cho tiết kiệm: {error}")
 
     header_text, action = st.columns([4, 1], vertical_alignment="center")
     with header_text:
@@ -308,7 +384,7 @@ def render_saving_goals() -> None:
 
     summary = st.columns(4)
     with summary[0]:
-        _render_summary_card("↗", "Đã tích lũy", format_vnd(total_saved), "Tổng tiến độ các mục tiêu")
+        _render_summary_card("↗", "Đã tích lũy", format_vnd(total_saved), "Tiền trong ví dành cho mục tiêu tiết kiệm")
     with summary[1]:
         _render_summary_card("◎", "Tổng mục tiêu", format_vnd(total_target), "Theo các kế hoạch hiện có")
     with summary[2]:
@@ -350,6 +426,6 @@ def render_saving_goals() -> None:
             columns = st.columns(2)
             for column, goal in zip(columns, visible[start:start + 2]):
                 with column:
-                    _render_goal_card(goal)
+                    _render_goal_card(goal, available_savings)
 
     _render_goal_management(valid_goals)

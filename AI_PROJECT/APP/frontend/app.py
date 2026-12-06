@@ -19,6 +19,7 @@ from frontend.components.design_system import (
 )
 from frontend.components.notification_center import (
     render_account_menu,
+    render_notification_button,
     render_notification_center,
 )
 from frontend.user_state import get_user_id, set_user
@@ -111,7 +112,9 @@ with topbar_title:
     st.title("AI Expense Assistant")
     st.caption("Trợ lý quản lý chi tiêu thông minh dành cho sinh viên")
 with topbar_notifications:
-    notification_slot = st.empty()
+    render_notification_button()
+
+render_notification_center()
 
 if selected_page == "AI Chat":
     render_ai_assistant()
@@ -125,6 +128,3 @@ elif selected_page == "Saving Goals":
     render_saving_goals()
 else:
     render_account(_logout_current_user)
-
-with notification_slot.container():
-    render_notification_center()
