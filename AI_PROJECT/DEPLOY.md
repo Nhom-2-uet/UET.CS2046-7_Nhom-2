@@ -15,7 +15,7 @@ không thể được app trên cloud sử dụng.
 
 Đưa phiên bản cần triển khai của repository lên GitHub. Trong Streamlit Community
 Cloud, chọn repository và nhánh, đặt entrypoint là
-`AI_PROJECT/APP/frontend/app.py`, và chọn Python 3.12. Streamlit Cloud tìm file
+`AI_PROJECT/src/finance_app/frontend/app.py`, và chọn Python 3.12. Streamlit Cloud tìm file
 dependencies ở thư mục gốc repository; dự án đã có `requirements.txt` tại đó.
 
 ## Khai báo Secrets trong Streamlit Community Cloud

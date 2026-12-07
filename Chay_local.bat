@@ -6,7 +6,7 @@ rem Run from the repository root, regardless of the caller's current directory.
 cd /d "%~dp0"
 set "PROJECT_DIR=%~dp0AI_PROJECT"
 set "VENV_DIR=%~dp0venv"
-set "APP_FILE=%PROJECT_DIR%\APP\frontend\app.py"
+set "APP_FILE=%PROJECT_DIR%\src\finance_app\frontend\app.py"
 set "REQUIREMENTS=%PROJECT_DIR%\requirements.txt"
 set "ENV_FILE=%PROJECT_DIR%\.env"
 set "ENV_TEMPLATE=%PROJECT_DIR%\.env.example"
