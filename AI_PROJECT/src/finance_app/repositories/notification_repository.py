@@ -213,15 +213,13 @@ def create_category_rebalance_once(
     payload: dict[str, Any],
     tone: str = "high",
 ) -> bool:
-    """Persist the first over-threshold prompt, independent of event retention/deletion."""
+    """Ensure a pending threshold prompt exists even if retention removed its event."""
     with open_cursor() as cursor:
         cursor.execute(
             """INSERT IGNORE INTO category_threshold_prompts
                (user_id, category_id, budget_month) VALUES (%s, %s, %s)""",
             (user_id, category_id, budget_month),
         )
-        if cursor.rowcount != 1:
-            return False
         cursor.execute(
             """INSERT IGNORE INTO notification_events
                (user_id, event_key, event_type, entity_id, title, body, payload, tone)

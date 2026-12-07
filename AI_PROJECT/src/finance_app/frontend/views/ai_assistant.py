@@ -68,15 +68,26 @@ def _looks_like_budget_adjustment(text: str) -> bool:
         "đặt hạn mức", "chỉnh hạn mức", "chỉnh lại hạn mức", "đổi hạn mức",
         "chỉnh ngân sách", "chỉnh lại ngân sách", "sửa ngân sách",
         "tăng hạn mức", "giảm hạn mức", "tăng thêm", "giảm thêm",
+        "chia đều", "chia bằng nhau", "phân bổ đều",
     )
     return any(phrase in normalized for phrase in action_phrases)
 
 
 def _explicit_monthly_income(text: str) -> int | None:
-    match = re.search(
-        r"thu\s+nhập\s+(?:tháng|hàng\s+tháng)[^\d]{0,40}(\d[\d.,]*)\s*(tỷ|tỉ|triệu|tr|củ|nghìn|ngàn|k|đồng|đ|vnd)",
-        text or "", re.IGNORECASE,
-    )
+    source = text or ""
+    match = None
+    for income_marker in re.finditer(r"thu\s+nhập", source, re.IGNORECASE):
+        window = source[income_marker.start():income_marker.start() + 110]
+        candidate = re.search(
+            r"(\d[\d.,]*)\s*(tỷ|tỉ|triệu|tr|củ|nghìn|ngàn|k|đồng|đ|vnd)",
+            window, re.IGNORECASE,
+        )
+        if not candidate:
+            continue
+        context = window[:candidate.start()] + window[candidate.end():candidate.end() + 25]
+        if re.search(r"tháng|hàng\s+tháng|mỗi\s+tháng|/\s*tháng", context, re.IGNORECASE):
+            match = candidate
+            break
     if not match:
         return None
     raw = match.group(1)
@@ -115,19 +126,19 @@ def _render_ai_budget_planner() -> None:
     """Collect a monthly income profile, generate an editable AI plan, and save on confirmation."""
     user_id = get_user_id()
     widget_scope = str(user_id or "anonymous")
-    if st.session_state.get("ai_budget_plan_version") != 2:
+    if st.session_state.get("ai_budget_plan_version") != 3:
         st.session_state.pop("ai_budget_plan", None)
         st.session_state.pop("ai_budget_plan_profile", None)
-        st.session_state["ai_budget_plan_version"] = 2
+        st.session_state["ai_budget_plan_version"] = 3
     profile_key = f"ai_budget_saved_profile:{widget_scope}"
     error_key = f"ai_budget_profile_load_error:{widget_scope}"
     profile_version_key = f"ai_budget_profile_version:{widget_scope}"
-    if st.session_state.get(profile_version_key) != 1:
+    if st.session_state.get(profile_version_key) != 2:
         st.session_state.pop(profile_key, None)
         st.session_state.pop(error_key, None)
         st.session_state.pop(f"ai_plan_monthly_income:{widget_scope}", None)
         st.session_state.pop(f"ai_plan_budget_percent:{widget_scope}", None)
-        st.session_state[profile_version_key] = 1
+        st.session_state[profile_version_key] = 2
     revision_key = f"ai_budget_plan_revision:{widget_scope}"
     if st.session_state.get("ai_budget_plan_user_id") != user_id:
         st.session_state.pop("ai_budget_plan", None)
@@ -196,10 +207,6 @@ def _render_ai_budget_planner() -> None:
         income_widget_key = f"ai_plan_monthly_income:{widget_scope}"
         if parsed_income is not None and st.session_state.get(income_widget_key) != parsed_income:
             st.session_state[income_widget_key] = parsed_income
-        budget_widget_key = f"ai_plan_budget_percent:{widget_scope}"
-        active_profile = st.session_state.get("ai_budget_plan_profile") or {}
-        if active_profile.get("budget_percent") == 100 and st.session_state.get(budget_widget_key) != 100:
-            st.session_state[budget_widget_key] = 100
         with st.form(f"ai_budget_planner_form:{widget_scope}"):
             income = st.number_input(
                 "Thu nhập thực nhận mỗi tháng (VND)",
@@ -256,7 +263,7 @@ def _render_ai_budget_planner() -> None:
                     current_profile = st.session_state.get("ai_budget_plan_profile") or {}
                     plan_revision = int(st.session_state.get(revision_key, 0))
                     current_allocations = []
-                    if current_plan and current_profile:
+                    if current_plan and current_profile and _looks_like_budget_adjustment(lifestyle):
                         for index, item in enumerate(current_plan.get("allocations", [])):
                             amount_key = (
                                 f"ai_plan_limit:{widget_scope}:{plan_revision}:"
@@ -297,7 +304,12 @@ def _render_ai_budget_planner() -> None:
                             "budget_percent": int(budget_percent),
                             "payday": payday,
                             "recurring": recurring,
-                            "mode": "adjust" if current_plan and current_profile else "generate",
+                            "mode": (
+                                "adjust"
+                                if current_plan and current_profile
+                                and _looks_like_budget_adjustment(lifestyle)
+                                else "generate"
+                            ),
                             "allocations": current_allocations,
                         }
                         st.session_state[f"ai_budget_lifestyle_clarification:{widget_scope}"] = (
@@ -409,7 +421,8 @@ def _render_ai_budget_planner() -> None:
             st.markdown("**Bản đề xuất — kiểm tra và chỉnh hạn mức trước khi lưu**")
             st.caption(plan.get("explanation") or plan.get("adjustment_summary", ""))
             cap_col, save_col = st.columns(2)
-            cap_col.metric(f"Trần chi tiêu ({int(profile.get('budget_percent', 70))}%)", format_vnd(plan["spending_cap_vnd"]))
+            cap_percent = round(int(plan["spending_cap_vnd"]) * 100 / int(profile["income"]))
+            cap_col.metric(f"Trần chi tiêu ({cap_percent}%)", format_vnd(plan["spending_cap_vnd"]))
             edited_allocations = []
             revision = int(st.session_state.get(revision_key, 0))
             for index, item in enumerate(plan.get("allocations", [])):
@@ -530,6 +543,7 @@ def _render_ai_budget_planner() -> None:
             allocated = sum(item["amount_vnd"] for item in edited_allocations)
             planned_saving = int(profile["income"]) - allocated
             save_col.metric("Dự kiến dành cho tiết kiệm", format_vnd(planned_saving))
+            save_col.caption("Tự tính bằng thu nhập tháng trừ tổng hạn mức đã phân bổ.")
             st.caption(
                 f"Áp dụng cho tháng {selected_month.month:02d}/{selected_month.year}. "
                 "Khoản tiết kiệm là dự kiến, không phải số tiền đã ghi nhận. "

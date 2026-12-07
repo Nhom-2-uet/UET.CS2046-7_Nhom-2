@@ -95,22 +95,36 @@ def _parse_budget_prompt_facts(text: str) -> tuple[int | None, list[dict[str, An
         previous_end = match.end()
         if amount is None:
             continue
+        next_start = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        following_text = text[match.end():min(next_start, match.end() + 55)]
         normalized = _normalize_command_text(segment)
-        if "thu nhap" in normalized and ("thang" in normalized or "hang thang" in normalized):
+        following = _normalize_command_text(following_text)
+        context = f"{normalized} {following}"
+        monthly_context = any(
+            cue in context for cue in ("moi thang", "hang thang", "thang")
+        )
+        if "thu nhap" in normalized and ("thang" in normalized or monthly_context):
             income = amount
             continue
-        next_start = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        following = _normalize_command_text(text[match.end():min(next_start, match.end() + 55)])
-        if any(word in normalized for word in ("dien nuoc", "tien dien", "tien nuoc")):
+        if any(word in context for word in ("dien nuoc", "tien dien", "tien nuoc")):
             category = "Khác"
             name = "Điện nước"
-        elif any(word in normalized for word in ("thue nha", "tien tro", "nha tro")):
+        elif any(word in context for word in ("thue nha", "tien tro", "nha tro")):
             category = "Tiền trọ"
             name = "Tiền thuê nhà"
         else:
             continue
         fixed_expenses.append({"name": name, "amount_vnd": amount, "category": category})
     return income, fixed_expenses
+
+
+def _parse_savings_target(text: str) -> int | None:
+    """Return an explicitly requested savings amount, if the user gave one."""
+    for match in _AMOUNT_PATTERN.finditer(text):
+        prefix = _normalize_command_text(text[max(0, match.start() - 70):match.start()])
+        if "tiet kiem" in prefix:
+            return _parse_amount_from_question(match.group(0))
+    return None
 
 
 def _normalize_command_text(value: str) -> str:
@@ -157,13 +171,90 @@ def _parse_direct_budget_adjustment(
     )
 
 
+def _parse_compound_budget_adjustments(
+    instruction: str,
+    category_names: list[str],
+    current: dict[str, dict[str, Any]],
+) -> tuple[list[BudgetAdjustmentOperation], str | None] | None:
+    """Parse separate amount/action clauses without reusing one action for all amounts."""
+    matches = list(_AMOUNT_PATTERN.finditer(instruction))
+    if len(matches) < 2:
+        return None
+
+    normalized_categories = {
+        _normalize_command_text(name): name for name in category_names
+    }
+    explicitly_named = {
+        name for normalized_name, name in normalized_categories.items()
+        if normalized_name and normalized_name in _normalize_command_text(instruction)
+    }
+    operations: list[BudgetAdjustmentOperation] = []
+    for index, match in enumerate(matches):
+        start = max(0, matches[index - 1].end() if index else match.start() - 100)
+        end = min(
+            matches[index + 1].start() if index + 1 < len(matches) else len(instruction),
+            match.end() + 60,
+        )
+        clause = instruction[start:end]
+        normalized_clause = _normalize_command_text(clause)
+        action = _explicit_budget_adjustment_action(normalized_clause)
+        amount = _parse_amount_from_question(match.group(0))
+        if action is None or amount is None:
+            return None
+
+        mentioned = [
+            name for normalized_name, name in normalized_categories.items()
+            if normalized_name and normalized_name in normalized_clause
+        ]
+        if len(mentioned) == 1:
+            category = mentioned[0]
+        elif not mentioned and any(
+            phrase in normalized_clause
+            for phrase in (
+                "muc bat ky", "danh muc bat ky",
+                "muc nao cung duoc", "danh muc nao cung duoc",
+            )
+        ):
+            candidates = [
+                name for name in category_names
+                if name not in explicitly_named
+                and int(current.get(name, {}).get("amount_vnd", 0)) >= amount
+            ]
+            if not candidates:
+                return (
+                    [],
+                    "Không tìm thấy danh mục nào khác có hạn mức đủ để giảm số tiền đã nêu.",
+                )
+            category = max(
+                candidates,
+                key=lambda name: int(current.get(name, {}).get("amount_vnd", 0)),
+            )
+        else:
+            return ([], "Bạn hãy nêu rõ danh mục áp dụng cho từng khoản điều chỉnh.")
+
+        operations.append(
+            BudgetAdjustmentOperation(
+                operation=action,
+                category=category,
+                amount_vnd=amount,
+            )
+        )
+
+    return (operations, None)
+
+
 def _explicit_budget_adjustment_action(normalized: str) -> str | None:
-    if any(phrase in normalized for phrase in ("tang them", "cong them")):
+    words = normalized.split()
+    if any(phrase in normalized for phrase in ("tang them", "cong them")) or (
+        "chinh" in words and "them" in words
+    ):
         return "increase"
-    if any(phrase in normalized for phrase in ("giam them", "giam bot", "bot di")):
+    if "giam" in words or any(phrase in normalized for phrase in ("giam bot", "bot di")):
         return "decrease"
-    if any(verb in normalized.split() for verb in ("dat", "chinh", "doi", "sua")) and any(
-        marker in normalized.split() for marker in ("thanh", "la", "bang", "muc")
+    if "dat han muc" in normalized:
+        return "set"
+    if any(verb in words for verb in ("dat", "chinh", "doi", "sua")) and any(
+        marker in words for marker in ("thanh", "la", "bang")
     ):
         return "set"
     return None
@@ -266,6 +357,7 @@ def _parse_budget_generation_preferences(
         return False, set(category_names) - {only_category}, only_category
 
     excluded = mentioned_categories if has_no_spend_cue or has_exclusion_marker else set()
+    excluded |= _parse_explicit_no_spend_categories(description, category_names)
     return equal_split, excluded, None
 
 
@@ -366,6 +458,20 @@ def _parse_explicit_no_spend_categories(
 ) -> set[str]:
     """Reliably identify categories named in direct no-spend statements."""
     normalized = _normalize_command_text(instruction)
+    rent_category = next(
+        (name for name in category_names if _normalize_command_text(name) == "tien tro"),
+        None,
+    )
+    rent_is_not_paid = (
+        rent_category is not None
+        and any(marker in normalized for marker in (
+            "khong tra tien thue nha", "khong phai tra tien thue nha",
+            "khong tra tien tro", "khong phai tra tien tro",
+            "khong ton tien thue nha", "khong mat tien thue nha",
+        ))
+    )
+    if rent_is_not_paid:
+        return {rent_category}
     no_spend_phrases = (
         "khong chi tien cho ", "khong chi cho ",
         "khong tieu tien cho ", "khong ton tien cho ",
@@ -804,6 +910,7 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         category_names = [item["name"] for item in categories]
         lifestyle_description = str(data.get("lifestyle_description", ""))
         prompt_income, prompt_fixed_expenses = _parse_budget_prompt_facts(lifestyle_description)
+        savings_target = _parse_savings_target(lifestyle_description)
         if prompt_income is not None:
             income = prompt_income
         fixed_monthly_expenses = list(data.get("fixed_monthly_expenses", []))
@@ -895,6 +1002,10 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             explanation = proposal.explanation
 
         spending_cap = income * budget_percent // 100
+        if savings_target is not None:
+            if savings_target >= income:
+                raise ValueError("Mục tiêu tiết kiệm phải nhỏ hơn thu nhập tháng.")
+            spending_cap = income - savings_target
         total_weight = sum(weights.values())
         fixed_by_category: dict[str, int] = {}
         for item in fixed_monthly_expenses:
@@ -903,10 +1014,6 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             if category in category_names and amount > 0:
                 fixed_by_category[category] = fixed_by_category.get(category, 0) + amount
         fixed_total = sum(fixed_by_category.values())
-        if fixed_by_category:
-            # A prompt asking to budget the money left after named fixed costs
-            # makes the full income envelope explicit, independent of the default reserve slider.
-            spending_cap = income
         if fixed_total > spending_cap:
             return {
                 "invalid_instruction": True,
@@ -982,10 +1089,18 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             priority_category = max(eligible_categories, key=lambda name: weights[name])
             next(item for item in allocations if item["category"] == priority_category)["amount_vnd"] += spending_cap - allocated
         allocated = sum(item["amount_vnd"] for item in allocations)
+        if savings_target is not None:
+            savings_text = f"{savings_target:,}".replace(",", ".")
+            cap_text = f"{spending_cap:,}".replace(",", ".")
+            explanation = (
+                f"Giữ lại chính xác {savings_text} đ cho mục tiêu tiết kiệm; "
+                f"phân bổ tối đa {cap_text} đ cho chi tiêu. {explanation}"
+            )
         return {
             "monthly_net_income_vnd": income,
             "spending_cap_vnd": spending_cap,
-            "monthly_budget_percent": 100 if fixed_by_category else budget_percent,
+            "monthly_budget_percent": budget_percent,
+            "savings_target_vnd": savings_target,
             "allocated_vnd": allocated,
             "planned_saving_vnd": income - allocated,
             "allocations": allocations,
@@ -1021,6 +1136,9 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         instruction = original_instruction
         if clarification_answer:
             instruction = f"{original_instruction}\nNgười dùng làm rõ: {clarification_answer}"
+        savings_target = _parse_savings_target(original_instruction)
+        if savings_target is not None and savings_target >= income:
+            raise ValueError("Mục tiêu tiết kiệm phải nhỏ hơn thu nhập tháng.")
         percentage_request = _parse_percentage_category_allocation(
             instruction, category_names
         )
@@ -1093,8 +1211,12 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             if not eligible:
                 raise ValueError("Không còn danh mục nào để chia ngân sách.")
             # Explicit fixed expenses are locked at the amounts the user gave.
-            # Divide the actual remainder of monthly income among the other categories.
-            variable_total = max(0, income - sum(fixed_by_category.values()))
+            # Divide the remaining budget cap after reserving the user's fixed costs.
+            spending_envelope = (
+                income - savings_target if savings_target is not None
+                else income * budget_percent // 100
+            )
+            variable_total = max(0, spending_envelope - sum(fixed_by_category.values()))
             if not fixed_by_category:
                 variable_total = total_to_distribute
             base_amount, remainder = divmod(variable_total, len(eligible))
@@ -1165,14 +1287,25 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 + " về 0 đ và dùng AI phân bổ lại ngân sách cho các mục còn lại theo mức độ cần thiết."
             )
         else:
-            direct_operation = _parse_direct_budget_adjustment(instruction, category_names)
+            compound_result = _parse_compound_budget_adjustments(
+                instruction, category_names, current
+            )
+            if compound_result is not None:
+                compound_operations, compound_clarification = compound_result
+                if compound_clarification:
+                    return {"clarification": compound_clarification}
+                direct_operation = None
+            else:
+                compound_operations = []
+                direct_operation = _parse_direct_budget_adjustment(instruction, category_names)
             mentioned_categories = {
                 name for name in category_names
                 if _normalize_command_text(name) in normalized_instruction
             }
             lifestyle_cues = ("thuong ", "hay ", "can ", "uu tien ", "phan lon ", "muon danh ")
             is_lifestyle_replan = (
-                direct_operation is None
+                compound_result is None
+                and direct_operation is None
                 and len(mentioned_categories) >= 2
                 and any(cue in normalized_instruction for cue in lifestyle_cues)
                 and not _parse_amount_from_question(instruction)
@@ -1207,6 +1340,8 @@ def execute(command: str, data: dict[str, Any]) -> Any:
                 operations = []
                 handled_reallocation = True
                 adjustment_summary = "Đã tạo lại phân bổ theo các ưu tiên trong mô tả; hãy kiểm tra bản xem trước."
+            elif compound_result is not None:
+                operations = compound_operations
             elif direct_operation:
                 operations = [direct_operation]
             else:
@@ -1254,10 +1389,11 @@ def execute(command: str, data: dict[str, Any]) -> Any:
             row["rationale"] = "Đã điều chỉnh theo yêu cầu của bạn."
 
         allocations = [current[name] for name in category_names if name in current]
-        spending_cap = income * budget_percent // 100
+        spending_cap = (
+            income - savings_target if savings_target is not None
+            else income * budget_percent // 100
+        )
         allocated = sum(item["amount_vnd"] for item in allocations)
-        if fixed_by_category and handled_reallocation:
-            spending_cap = max(spending_cap, allocated)
         if allocated > spending_cap:
             raise ValueError(
                 f"Tổng hạn mức sau điều chỉnh là {allocated:,} đ, vượt trần "
@@ -1266,7 +1402,8 @@ def execute(command: str, data: dict[str, Any]) -> Any:
         return {
             "monthly_net_income_vnd": income,
             "spending_cap_vnd": spending_cap,
-            "monthly_budget_percent": 100 if fixed_by_category and handled_reallocation else budget_percent,
+            "monthly_budget_percent": budget_percent,
+            "savings_target_vnd": savings_target,
             "allocated_vnd": allocated,
             "planned_saving_vnd": income - allocated,
             "allocations": allocations,

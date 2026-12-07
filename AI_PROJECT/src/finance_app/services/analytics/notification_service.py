@@ -47,7 +47,10 @@ class NotificationService:
         remaining = amount
         reductions = {int(row["category_id"]): 0 for row in others}
         capacity = {
-            int(row["category_id"]): max(0, int(row["limit_vnd"]))
+            int(row["category_id"]): max(
+                0,
+                int(row["limit_vnd"]) - int(spent_by_id.get(int(row["category_id"]), 0)),
+            )
             for row in others
         }
         active = list(reductions)
